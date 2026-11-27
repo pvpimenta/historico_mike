@@ -1640,6 +1640,8 @@ CAMPOS_NUTRI = ["proteina_bruta_percentual", "extrato_etereo_percentual", "fosfo
 
 def _erro_transitorio(e):
     t = str(e).lower()
+    if "resource_exhausted" in t or "quota" in t:      # cota esgotada: repetir não adianta
+        return False
     return any(s in t for s in ("client has been closed", "503", "429", "unavailable",
                                 "overloaded", "timeout", "timed out", "connection"))
 
@@ -1697,20 +1699,21 @@ def _ler_rotulo_por_ocr(img):
               "\n\nTEXTO DO RÓTULO:\n" + texto[:8000])
     return executar_ia_com_fallback(prompt, json_mode=True)
 
-def pesquisar_rotulo_na_internet(marca, tipo, indicacao, faltantes):
-    """Agente de pesquisa: Gemini + Google Search para completar os níveis de garantia que a foto não mostrou."""
+def _prompt_pesquisa_rotulo(marca, tipo, indicacao, faltantes):
     nomes = {"proteina_bruta_percentual": "proteína bruta", "extrato_etereo_percentual": "extrato etéreo (gordura)",
              "fosforo_percentual": "fósforo", "sodio_percentual": "sódio", "calcio_percentual": "cálcio"}
-    prompt = (
+    return (
         f"Pesquise na internet (site oficial do fabricante ou lojas confiáveis) os NÍVEIS DE GARANTIA da ração "
         f"'{marca}' (tipo: {tipo}; indicação: {indicacao or 'n/d'}). "
         f"Preciso apenas de: {', '.join(nomes[c] for c in faltantes)}. "
         "Use os valores mínimos/máximos como publicados, em %. Se não encontrar com segurança, use null — nunca invente. "
         'Responda SOMENTE com JSON: {"' + '": 0.0, "'.join(faltantes) + '": 0.0, "fonte": "site consultado"}'
     )
+
+def _pesquisar_gemini(prompt):
+    """Agente 1: Gemini + Google Search (usa a cota de 'grounding' da sua chave Gemini)."""
     cfg = types.GenerateContentConfig(tools=[types.Tool(google_search=types.GoogleSearch())])
-    resp = _gemini_generate(prompt, cfg)       # (JSON mode e Google Search não combinam em todos os modelos)
-    achados = _carregar_json(resp.text)
+    resp = _gemini_generate(prompt, cfg, tentativas=2)   # JSON mode e Google Search não combinam em todos os modelos
     fontes = []
     try:
         for ch in resp.candidates[0].grounding_metadata.grounding_chunks or []:
@@ -1718,7 +1721,50 @@ def pesquisar_rotulo_na_internet(marca, tipo, indicacao, faltantes):
                 fontes.append((ch.web.title or ch.web.uri, ch.web.uri))
     except Exception:
         pass
-    return achados, fontes[:4]
+    return resp.text, fontes
+
+def _pesquisar_groq(prompt):
+    """Agente 2: Groq Compound (pesquisa na web feita no servidor da Groq)."""
+    api_key = st.secrets.get("GROQ_API_KEY")
+    if not api_key:
+        raise ValueError("Chave GROQ_API_KEY não encontrada nos Secrets.")
+    modelo = st.secrets.get("GROQ_SEARCH_MODEL", "groq/compound-mini")
+    client = OpenAI(base_url="https://api.groq.com/openai/v1", api_key=api_key, timeout=60)
+    resp = client.chat.completions.create(model=modelo, messages=[{"role": "user", "content": prompt}])
+    msg = resp.choices[0].message
+    fontes = []
+    try:
+        extra = getattr(msg, "model_extra", None) or {}
+        for ferramenta in extra.get("executed_tools") or []:
+            resultados = ((ferramenta.get("search_results") or {}).get("results")) or []
+            for r in resultados:
+                if r.get("url"):
+                    fontes.append((r.get("title") or r["url"], r["url"]))
+    except Exception:
+        pass
+    return msg.content, fontes
+
+def pesquisar_rotulo_na_internet(marca, tipo, indicacao, faltantes):
+    """Tenta os agentes de pesquisa na ordem definida em PESQUISA_PROVEDOR ('gemini' ou 'groq';
+    padrão: gemini primeiro). Se um falhar (ex.: 429 sem cota), usa o outro automaticamente."""
+    prompt = _prompt_pesquisa_rotulo(marca, tipo, indicacao, faltantes)
+    agentes = [("Gemini", _pesquisar_gemini, "GEMINI_API_KEY"), ("Groq", _pesquisar_groq, "GROQ_API_KEY")]
+    if str(st.secrets.get("PESQUISA_PROVEDOR", "gemini")).strip().lower() == "groq":
+        agentes.reverse()
+    notas = []
+    for nome, funcao, secret in agentes:
+        if not st.secrets.get(secret):
+            continue
+        try:
+            texto, fontes = funcao(prompt)
+            achados = _carregar_json(texto)
+            if not isinstance(achados, dict):
+                raise ValueError("resposta fora do formato JSON")
+            return achados, fontes[:4], nome, notas
+        except Exception as e:
+            motivo = "cota esgotada" if _erro_transitorio(e) is False and ("quota" in str(e).lower() or "resource_exhausted" in str(e).lower()) else str(e)[:120]
+            notas.append(f"Pesquisa via {nome} falhou ({motivo}).")
+    raise RuntimeError(" ".join(notas) or "Nenhuma chave de IA disponível para pesquisar.")
 
 def analisar_rotulo_com_ia(imagem_bytes, pesquisar_web=True):
     """1) lê a foto (visão; se falhar, OCR+texto)  2) se faltar campo, pesquisa na internet.
@@ -1745,7 +1791,9 @@ def analisar_rotulo_com_ia(imagem_bytes, pesquisar_web=True):
     marca = str(dados.get("marca") or "")
     if pesquisar_web and faltantes and marca and "identificado" not in marca.lower():
         try:
-            achados, fontes = pesquisar_rotulo_na_internet(marca, dados.get("tipo", ""), dados.get("indicacao", ""), faltantes)
+            achados, fontes, agente, notas = pesquisar_rotulo_na_internet(marca, dados.get("tipo", ""), dados.get("indicacao", ""), faltantes)
+            avisos.extend(notas)
+            dados["_agente_web"] = agente
             for c in faltantes:
                 v = para_numero((achados or {}).get(c))
                 if v and 0 < v <= 100:
@@ -1818,9 +1866,9 @@ with tab7:
             st.subheader("⚙️ Rever e Confirmar a Dieta")
             for av in dados_d.get("_avisos", []):
                 st.warning(av)
-            if dados_d.get("_fontes"):
-                st.caption("🌐 Parte dos valores veio da internet — confira antes de guardar. Fontes: "
-                           + " · ".join(f"[{t}]({u})" for t, u in dados_d["_fontes"]))
+            if dados_d.get("_agente_web"):
+                st.caption(f"🌐 Parte dos valores veio da internet (pesquisa via {dados_d['_agente_web']}) — confira antes de guardar."
+                           + (" Fontes: " + " · ".join(f"[{t}]({u})" for t, u in dados_d.get("_fontes", [])) if dados_d.get("_fontes") else ""))
             with st.form("form_dieta"):
                 c1, c2 = st.columns(2)
                 marca = c1.text_input("🍲 Marca / Linha", value="" if "identificado" in marca_ia.lower() else marca_ia)
