@@ -829,7 +829,8 @@ Retorne EXCLUSIVAMENTE um JSON com esta estrutura:
   "ingredientes_principais": "Lista curta dos 3 primeiros ingredientes",
   "indicacao": "Se houver (ex: Filhotes, Renal, Obesidade)"
 }
-Use os valores MÍNIMOS/MÁXIMOS dos Níveis de Garantia como estão impressos. Se a imagem não for de um rótulo ou algum valor não estiver presente, use 0.0 para números e "Não identificado" para textos."""
+Use os valores MÍNIMOS/MÁXIMOS dos Níveis de Garantia como estão impressos. Se o rótulo trouxer g/kg ou mg/kg, converta para % (10 g/kg = 1 %; 1000 mg/kg = 0,1 %).
+Se a imagem não for de um rótulo ou algum valor NÃO estiver impresso, use null (nunca 0.0) para números e "Não identificado" para textos."""
 
 DIETA_VAZIA = {"marca": "", "tipo": "Seca", "proteina_bruta_percentual": 0.0, "extrato_etereo_percentual": 0.0,
                "fosforo_percentual": 0.0, "sodio_percentual": 0.0, "calcio_percentual": 0.0,
@@ -1634,25 +1635,131 @@ with tab6:
 # ==========================================
 # SEPARADOR 7: NUTRIÇÃO (guardada no Supabase)
 # ==========================================
-def analisar_rotulo_com_ia(imagem_bytes):
-    """Uma única chamada de visão; o resultado fica em cache (mesma foto = zero chamadas novas)."""
-    api_key = st.secrets.get("GEMINI_API_KEY")
-    if not api_key:
-        raise ValueError("Chave GEMINI_API_KEY não encontrada nos Secrets.")
-    chave = _chave_cache(PROMPT_ROTULO, True, hashlib.sha256(imagem_bytes).hexdigest())
+CAMPOS_NUTRI = ["proteina_bruta_percentual", "extrato_etereo_percentual", "fosforo_percentual",
+                "sodio_percentual", "calcio_percentual"]
+
+def _erro_transitorio(e):
+    t = str(e).lower()
+    return any(s in t for s in ("client has been closed", "503", "429", "unavailable",
+                                "overloaded", "timeout", "timed out", "connection"))
+
+def _gemini_generate(contents, config=None, tentativas=3):
+    """Chama o Gemini com um cliente NOVO e MANTIDO VIVO durante toda a chamada.
+    (O erro 'client has been closed' acontece quando o Client é criado e usado numa
+    única linha: o Python o descarta, o __del__ fecha a conexão e a requisição falha.)"""
+    ultimo_erro = None
+    for i in range(tentativas):
+        api_key = st.secrets.get("GEMINI_API_KEY")
+        if not api_key:
+            raise ValueError("Chave GEMINI_API_KEY não encontrada nos Secrets.")
+        client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=90_000))
+        try:
+            return client.models.generate_content(model=_modelo_gemini(), contents=contents, config=config)
+        except Exception as e:
+            ultimo_erro = e
+            if not _erro_transitorio(e) or i == tentativas - 1:
+                raise
+            time.sleep(1.5 * (i + 1))
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
+    raise ultimo_erro
+
+def _preparar_foto_rotulo(imagem_bytes):
+    """Corrige a rotação EXIF das fotos de celular e reduz o tamanho."""
+    img = ImageOps.exif_transpose(Image.open(BytesIO(imagem_bytes))).convert("RGB")
+    img.thumbnail((1600, 1600))
+    return img
+
+def _sanear_rotulo(d):
+    """Valores impossíveis (>100 %) viram null, para serem pesquisados ou digitados à mão."""
+    for c in CAMPOS_NUTRI:
+        v = para_numero(d.get(c))
+        d[c] = None if (v is None or v <= 0 or v > 100) else v
+    return d
+
+def _faltando_rotulo(d):
+    return [c for c in CAMPOS_NUTRI if not para_numero(d.get(c))]
+
+def _ler_rotulo_por_visao(img):
+    resp = _gemini_generate([PROMPT_ROTULO, img],
+                            types.GenerateContentConfig(response_mime_type="application/json"))
+    return _carregar_json(resp.text)
+
+def _ler_rotulo_por_ocr(img):
+    """Reserva: OCR local + IA de texto (Gemini -> Groq), caso a visão do Gemini falhe."""
+    texto = extrair_texto_imagem(img)
+    if not texto.strip():
+        raise ValueError("O OCR não encontrou texto legível na foto.")
+    prompt = (PROMPT_ROTULO + "\n\n(Em vez da imagem, você receberá o texto extraído por OCR do rótulo.)"
+              "\n\nTEXTO DO RÓTULO:\n" + texto[:8000])
+    return executar_ia_com_fallback(prompt, json_mode=True)
+
+def pesquisar_rotulo_na_internet(marca, tipo, indicacao, faltantes):
+    """Agente de pesquisa: Gemini + Google Search para completar os níveis de garantia que a foto não mostrou."""
+    nomes = {"proteina_bruta_percentual": "proteína bruta", "extrato_etereo_percentual": "extrato etéreo (gordura)",
+             "fosforo_percentual": "fósforo", "sodio_percentual": "sódio", "calcio_percentual": "cálcio"}
+    prompt = (
+        f"Pesquise na internet (site oficial do fabricante ou lojas confiáveis) os NÍVEIS DE GARANTIA da ração "
+        f"'{marca}' (tipo: {tipo}; indicação: {indicacao or 'n/d'}). "
+        f"Preciso apenas de: {', '.join(nomes[c] for c in faltantes)}. "
+        "Use os valores mínimos/máximos como publicados, em %. Se não encontrar com segurança, use null — nunca invente. "
+        'Responda SOMENTE com JSON: {"' + '": 0.0, "'.join(faltantes) + '": 0.0, "fonte": "site consultado"}'
+    )
+    cfg = types.GenerateContentConfig(tools=[types.Tool(google_search=types.GoogleSearch())])
+    resp = _gemini_generate(prompt, cfg)       # (JSON mode e Google Search não combinam em todos os modelos)
+    achados = _carregar_json(resp.text)
+    fontes = []
+    try:
+        for ch in resp.candidates[0].grounding_metadata.grounding_chunks or []:
+            if ch.web and ch.web.uri:
+                fontes.append((ch.web.title or ch.web.uri, ch.web.uri))
+    except Exception:
+        pass
+    return achados, fontes[:4]
+
+def analisar_rotulo_com_ia(imagem_bytes, pesquisar_web=True):
+    """1) lê a foto (visão; se falhar, OCR+texto)  2) se faltar campo, pesquisa na internet.
+    O resultado fica em cache: mesma foto = zero chamadas novas."""
+    chave = _chave_cache(PROMPT_ROTULO, True, f"{hashlib.sha256(imagem_bytes).hexdigest()}|web={pesquisar_web}")
     cache = _cache_ia()
     if chave in cache:
         return copy.deepcopy(cache[chave])
-    img = Image.open(BytesIO(imagem_bytes))
-    img.thumbnail((1600, 1600))
-    resposta = genai.Client(api_key=api_key).models.generate_content(
-        model=_modelo_gemini(),
-        contents=[PROMPT_ROTULO, img],
-        config=types.GenerateContentConfig(response_mime_type="application/json"),
-    )
-    dados_rotulo = _carregar_json(resposta.text)
-    _guardar_cache(chave, dados_rotulo)
-    return dados_rotulo
+
+    img = _preparar_foto_rotulo(imagem_bytes)
+    origem, avisos = "foto", []
+    try:
+        dados = _ler_rotulo_por_visao(img)
+    except Exception as e:
+        avisos.append(f"A leitura por imagem falhou ({str(e)[:120]}); usei OCR local + IA de texto.")
+        dados = _ler_rotulo_por_ocr(img)
+        origem = "ocr"
+    if not isinstance(dados, dict):
+        raise ValueError("A IA devolveu um formato inesperado para o rótulo.")
+    dados = _sanear_rotulo(dados)
+
+    dados["_fontes"] = []
+    faltantes = _faltando_rotulo(dados)
+    marca = str(dados.get("marca") or "")
+    if pesquisar_web and faltantes and marca and "identificado" not in marca.lower():
+        try:
+            achados, fontes = pesquisar_rotulo_na_internet(marca, dados.get("tipo", ""), dados.get("indicacao", ""), faltantes)
+            for c in faltantes:
+                v = para_numero((achados or {}).get(c))
+                if v and 0 < v <= 100:
+                    dados[c] = v
+            dados["_fontes"] = fontes
+            origem += "+web"
+        except Exception as e:
+            avisos.append(f"A pesquisa na internet falhou: {str(e)[:160]}")
+    dados["_origem"] = origem
+    dados["_avisos"] = avisos
+    if _faltando_rotulo(dados):
+        dados["_avisos"].append("Alguns níveis de garantia não foram encontrados — preencha à mão.")
+    _guardar_cache(chave, dados)
+    return dados
 
 
 def _num_dieta(valor):
@@ -1685,15 +1792,18 @@ with tab7:
     with col_ia:
         if foto_upload is not None:
             st.image(foto_upload, caption="Rótulo Carregado", use_container_width=True)
-            if tem_gemini:
+            if tem_gemini or tem_groq:
+                buscar_web = st.checkbox("🌐 Completar com pesquisa na internet", value=tem_gemini, disabled=not tem_gemini,
+                                         help="Se a foto não mostrar algum nível de garantia, a IA pesquisa o produto na web.")
                 if st.button("🧠 Ler rótulo com IA", type="primary", use_container_width=True):
-                    with st.spinner("A ler o rótulo..."):
+                    with st.spinner("A ler o rótulo e a pesquisar o que faltar..."):
                         try:
-                            st.session_state["dados_dieta_temp"] = analisar_rotulo_com_ia(foto_upload.getvalue())
+                            st.session_state["dados_dieta_temp"] = analisar_rotulo_com_ia(
+                                foto_upload.getvalue(), pesquisar_web=bool(buscar_web and tem_gemini))
                         except Exception as e:
                             st.error(f"Erro ao analisar a imagem: {e}")
             else:
-                st.info("Sem GEMINI_API_KEY nos Secrets: preencha manualmente.")
+                st.info("Sem chave de IA nos Secrets: preencha manualmente.")
     with col_manual:
         if st.button("✍️ Preencher manualmente (sem IA)", use_container_width=True):
             st.session_state["dados_dieta_temp"] = dict(DIETA_VAZIA)
@@ -1706,6 +1816,11 @@ with tab7:
 
         with st.container(border=True):
             st.subheader("⚙️ Rever e Confirmar a Dieta")
+            for av in dados_d.get("_avisos", []):
+                st.warning(av)
+            if dados_d.get("_fontes"):
+                st.caption("🌐 Parte dos valores veio da internet — confira antes de guardar. Fontes: "
+                           + " · ".join(f"[{t}]({u})" for t, u in dados_d["_fontes"]))
             with st.form("form_dieta"):
                 c1, c2 = st.columns(2)
                 marca = c1.text_input("🍲 Marca / Linha", value="" if "identificado" in marca_ia.lower() else marca_ia)
