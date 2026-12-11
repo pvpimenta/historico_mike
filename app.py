@@ -85,24 +85,65 @@ supabase: Client = create_client(supabase_url, supabase_key)
 # PROVEDORES DE IA E SISTEMA DE FALLBACK
 # ==========================================
 
+# Modelo padrão (pode ser trocado em Secrets: GEMINI_MODEL = "...").
+# Se o nome configurado não existir (erro 404), o app tenta automaticamente o alias abaixo.
+MODELO_GEMINI_PADRAO = "gemini-3.7-flash"
+MODELO_GEMINI_RESERVA = "gemini-flash-latest"
+
 def _modelo_gemini():
-    return st.secrets.get("GEMINI_MODEL", "gemini-3.8-flash")
+    return st.secrets.get("GEMINI_MODEL", MODELO_GEMINI_PADRAO)
 
 
-def _chamar_gemini(prompt, json_mode=False):
+def _erro_transitorio(e):
+    t = str(e).lower()
+    if "resource_exhausted" in t or "quota" in t:      # cota esgotada: repetir não adianta
+        return False
+    return any(s in t for s in ("client has been closed", "503", "429", "unavailable",
+                                "overloaded", "timeout", "timed out", "connection"))
+
+
+def _erro_modelo_inexistente(e):
+    t = str(e).lower()
+    return any(s in t for s in ("404", "not_found", "not found", "no longer available"))
+
+
+def _gemini_generate(contents, config=None, tentativas=3):
+    """Chama o Gemini com um cliente NOVO e MANTIDO VIVO durante toda a chamada.
+    (O erro 'client has been closed' acontece quando o Client é criado e usado numa
+    única linha: o Python o descarta, o __del__ fecha a conexão e a requisição falha.)
+    Se o modelo configurado não existir, tenta o modelo de reserva."""
     api_key = st.secrets.get("GEMINI_API_KEY")
     if not api_key:
         raise ValueError("Chave GEMINI_API_KEY não encontrada nos Secrets.")
-    
-    client = genai.Client(api_key=api_key)
+
+    modelos = [_modelo_gemini()]
+    if MODELO_GEMINI_RESERVA not in modelos:
+        modelos.append(MODELO_GEMINI_RESERVA)
+
+    ultimo_erro = None
+    for modelo in modelos:
+        for i in range(tentativas):
+            client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=90_000))
+            try:
+                return client.models.generate_content(model=modelo, contents=contents, config=config)
+            except Exception as e:
+                ultimo_erro = e
+                if _erro_modelo_inexistente(e):
+                    break                       # nome de modelo inválido: passa para o próximo
+                if not _erro_transitorio(e) or i == tentativas - 1:
+                    raise
+                time.sleep(1.5 * (i + 1))
+            finally:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+    raise ultimo_erro
+
+
+def _chamar_gemini(prompt, json_mode=False):
     config = types.GenerateContentConfig(response_mime_type="application/json") if json_mode else None
-    
-    response = client.models.generate_content(
-        model=_modelo_gemini(),
-        contents=prompt,
-        config=config
-    )
-    return response.text
+    return _gemini_generate(prompt, config).text
 
 
 def _chamar_groq(prompt, json_mode=False):
@@ -222,10 +263,21 @@ def _preparar_imagem_ocr(imagem):
 
 def extrair_texto_imagem(imagem):
     try:
-        return pytesseract.image_to_string(_preparar_imagem_ocr(imagem), lang='por', config='--psm 6')
+        # preserve_interword_spaces mantém as colunas das tabelas de exame separadas
+        return pytesseract.image_to_string(_preparar_imagem_ocr(imagem), lang='por',
+                                           config='--psm 6 -c preserve_interword_spaces=1')
     except Exception as e:
         st.error(f"Erro no OCR da imagem: {e}")
         return ""
+
+def _foto_para_part(img, lado_max=2400, qualidade=92):
+    """Envia a foto à IA como JPEG de alta qualidade. (Ao passar o objeto PIL direto, a biblioteca
+    recomprime com qualidade baixa e as letras pequenas de exames e rótulos ficam ilegíveis.)"""
+    img = ImageOps.exif_transpose(img).convert("RGB")
+    img.thumbnail((lado_max, lado_max))
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=qualidade)
+    return types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg")
 
 # ==========================================
 # FUNÇÕES DO BANCO DE DADOS (HISTÓRICO)
@@ -317,7 +369,7 @@ def construir_texto_relatorio(paciente, data_inicio, data_fim, incluir_resumo, i
                 linhas.append(f"🗓️ Data: {formatar_data_br(row['data'])} | Tipo: {row['tipo_documento']}")
                 linhas.append(f"🏥 Local/Médico: {row['medico']}")
                 linhas.append(f"📝 Detalhes: {row['resumo']}")
-                
+
                 params = row.get("parametros")
                 if isinstance(params, str):
                     try:
@@ -350,66 +402,52 @@ def limpar_texto_pdf(texto):
 def gerar_pdf_bytes(texto_relatorio):
     if not FPDF_DISPONIVEL:
         return None
-    
+
     pdf = FPDF()
     pdf.add_page()
     pdf.set_font("Helvetica", size=10)
     texto_limpo = limpar_texto_pdf(texto_relatorio)
 
-
-
-
-
-
     # Garantir que a cor da fonte é preta (R=0, G=0, B=0), sem azul!
     pdf.set_text_color(0, 0, 0)
-    
+
     for linha in texto_limpo.split('\n'):
         linha_str = linha.strip()
         if not linha_str:
             pdf.ln(3)
             continue
-            
-        # Títulos principais maiores para destacar bem no telemóvel (Tamanho 16)
+
+        # Títulos principais maiores para destacar bem no telemóvel
         if "RELATORIO CLINICO" in linha_str or "RELATÓRIO CLÍNICO" in linha_str:
             pdf.set_font("Helvetica", style="B", size=14)
             try:
-                # Altura da linha aumentada para 8
                 pdf.cell(pdf.epw, 8, linha_str, align="C", new_x="LMARGIN", new_y="NEXT")
             except Exception:
                 pdf.cell(0, 8, linha_str, ln=True, align="C")
-            # Retorna para o novo tamanho base otimizado para ecrãs
             pdf.set_font("Helvetica", size=12)
-            
-        # Subtítulos (Tamanho 14 para manter a hierarquia clara)
+
+        # Subtítulos
         elif any(t in linha_str for t in ("RESUMO CLINICO", "RESUMO CLÍNICO", "HISTORICO DE REGISTROS", "HISTÓRICO DE REGISTROS")):
             pdf.ln(2)
             pdf.set_font("Helvetica", style="B", size=12)
             try:
-                # Altura da linha aumentada para 7
                 pdf.multi_cell(pdf.epw, 7, linha_str, new_x="LMARGIN", new_y="NEXT")
             except Exception:
                 pdf.multi_cell(0, 7, linha_str)
-            # Retorna para o novo tamanho base
             pdf.set_font("Helvetica", size=12)
-            
+
         elif linha_str.startswith("===") or linha_str.startswith("---"):
             pdf.ln(1)
-            
-        # Texto normal (Tamanho 12 e entrelinhas maior para não cansar a vista)
+
+        # Texto normal
         else:
             try:
-                # Altura da linha alterada de 5 para 6 para leitura confortável
                 pdf.multi_cell(pdf.epw, 6, linha_str, new_x="LMARGIN", new_y="NEXT")
             except Exception:
                 pdf.multi_cell(0, 6, linha_str)
-                
-    return bytes(pdf.output())
-    
-    
-    
 
-    
+    return bytes(pdf.output())
+
 # ==========================================
 # FUNÇÕES DO PERFIL (FOTO E DATA NASCIMENTO)
 # ==========================================
@@ -426,13 +464,13 @@ def calcular_idade(data_nascimento):
     anos = hoje.year - data_nascimento.year
     meses = hoje.month - data_nascimento.month
     dias = hoje.day - data_nascimento.day
-    
+
     if dias < 0:
         meses -= 1
     if meses < 0:
         anos -= 1
         meses += 12
-        
+
     partes = []
     if anos > 0:
         partes.append(f"{anos} {'ano' if anos == 1 else 'anos'}")
@@ -440,7 +478,7 @@ def calcular_idade(data_nascimento):
         partes.append(f"{meses} {'mês' if meses == 1 else 'meses'}")
     if not partes:
         partes.append("Menos de 1 mês")
-        
+
     return " e ".join(partes)
 
 def salvar_perfil(nome_pet, foto_base64=None, data_nascimento=None, raca=None):
@@ -451,7 +489,7 @@ def salvar_perfil(nome_pet, foto_base64=None, data_nascimento=None, raca=None):
         dados["data_nascimento"] = str(data_nascimento)
     if raca is not None:
         dados["raca"] = raca
-        
+
     try:
         res = supabase.table("perfil").select("*").eq("nome_pet", nome_pet).execute()
         if res.data:
@@ -503,12 +541,25 @@ def para_numero(valor):
     except ValueError:
         return None
 
+_CHAVES_NOME_PARAM = ("parametro", "nome", "name", "exame")
+
 def _como_dict(params):
+    """Aceita dict, texto JSON ou lista de itens ({"parametro": "...", "valor": ...}).
+    (Algumas IAs devolvem lista em vez de dict; antes isso era descartado em silêncio.)"""
     if isinstance(params, str):
         try:
             params = json.loads(params)
         except Exception:
             return {}
+    if isinstance(params, list):
+        convertido = {}
+        for item in params:
+            if not isinstance(item, dict):
+                continue
+            nome = next((item[k] for k in _CHAVES_NOME_PARAM if item.get(k)), None)
+            if nome:
+                convertido[str(nome)] = {k: v for k, v in item.items() if k not in _CHAVES_NOME_PARAM}
+        params = convertido
     return params if isinstance(params, dict) else {}
 
 # Nome padronizado -> apelidos que aparecem nos laudos
@@ -639,6 +690,33 @@ def resumir_parametros(params):
             txt += f" (ref {a:g}–{b:g})"
         partes.append(txt)
     return "; ".join(partes)
+
+def tabela_conferencia(params, especie="cao"):
+    """Tabela para conferir, ANTES de guardar, o que a IA leu na foto.
+    Marca leituras suspeitas (resultado igual ao limite da referência = provável troca de coluna,
+    ou valor absurdamente fora do esperado = provável troca de linha)."""
+    linhas = []
+    for nome, bruto in _como_dict(params).items():
+        valor, unid, rmin, rmax = extrair_valor_param(bruto)
+        if valor is None:
+            continue
+        nome_pad = normalizar_nome_parametro(nome)
+        a, b = _normalizar_faixa(rmin, rmax)
+        situacao = classificar_valor(valor, a, b) if a is not None else "sem_ref"
+        alerta = ""
+        if a is not None and (valor == b or (a > 0 and valor == a)):
+            alerta = "⚠️ igual ao limite da referência — confira"
+        padrao = REFERENCIAS_PADRAO.get(nome_pad)
+        if not alerta and padrao and not padrao.get("milhar"):
+            lo, hi = padrao[especie]
+            if valor > hi * 10 or (lo > 0 and valor < lo / 10):
+                alerta = "⚠️ muito fora do esperado — confira com a foto"
+        linhas.append({
+            "Parâmetro": nome_pad, "Resultado": f"{valor:g}", "Unidade": unid or "—",
+            "Referência do laudo": f"{a:g} – {b:g}" if a is not None else "—",
+            "Situação": ROTULO_STATUS[situacao], "Alerta": alerta,
+        })
+    return pd.DataFrame(linhas)
 
 _COLUNAS_EXAMES = ["data", "parametro", "valor", "unidade", "ref_min", "ref_max", "origem_ref"]
 
@@ -798,16 +876,18 @@ def construir_fig_mini(df_ex, colunas=3):
 # ==========================================
 # PROMPTS (um único pedido à IA por documento / rótulo)
 # ==========================================
-PROMPT_EXTRACAO_EXAME = """Você é um assistente veterinário. Leia o texto extraído (via OCR/PDF) de um documento médico veterinário.
+PROMPT_EXTRACAO_EXAME = """Você é um assistente veterinário. Leia o documento médico veterinário descrito abaixo.
 
-TEXTO EXTRAÍDO:
-<<TEXTO>>
+<<ORIGEM>>
 
 Regras:
 - Responda SOMENTE com um JSON válido, sem comentários e sem markdown.
-- "data": data do documento/coleta no formato AAAA-MM-DD (no texto, as datas costumam estar em DD/MM/AAAA).
+- "data": data da COLETA (ou do documento) no formato AAAA-MM-DD. No documento as datas costumam estar em DD/MM/AAAA; prefira a data da coleta à data de impressão.
 - "parametros": inclua APENAS resultados numéricos de exames (hemograma, bioquímico, urinálise etc.), um item por parâmetro, com o nome padronizado em português (ex.: Hemácias, Hemoglobina, Hematócrito, VCM, HCM, CHCM, Leucócitos, Plaquetas, Ureia, Creatinina, ALT (TGP), Fosfatase Alcalina, Glicose, Proteínas Totais, Albumina, Fósforo, Cálcio, Colesterol, Sódio, Potássio, SDMA).
-- Cada parâmetro: {"valor": número, "unidade": "texto", "ref_min": número ou null, "ref_max": número ou null}. Use ponto como separador decimal e copie o valor exatamente como está no laudo, sem converter unidades. ref_min e ref_max são os valores de referência impressos no próprio laudo; se vier só "até X", use ref_min 0.
+- Leia LINHA POR LINHA. Em cada linha, "valor" é SEMPRE o RESULTADO do paciente. Os valores de referência ficam em outra coluna ("Valores de referência", "VR", "Intervalo") e vão SOMENTE em ref_min/ref_max. Nunca use um valor de referência como resultado e nunca misture dados de linhas diferentes.
+- Se uma linha tiver resultado relativo (%) e absoluto (/µL), crie DOIS itens separados, por exemplo "Neutrófilos Segmentados (%)" e "Neutrófilos Segmentados (absoluto)".
+- Se um valor estiver ilegível ou ausente, OMITA o parâmetro. Nunca invente nem estime.
+- Cada parâmetro: {"valor": número, "unidade": "texto", "ref_min": número ou null, "ref_max": número ou null}. Use ponto como separador decimal e copie o valor exatamente como está no laudo, sem converter unidades. ref_min e ref_max são os valores de referência impressos no próprio laudo; se vier só "até X", use ref_min 0; se o laudo não trouxer referência, use null nos dois.
 - Se o documento não tiver exames numéricos (receita, consulta etc.), use "parametros": {}.
 - "tipo_documento": Receita, Exame, Atestado, Fatura ou Consulta.
 - "resumo": resumo objetivo com medicamentos (e doses), resultados fora da referência e recomendações.
@@ -816,7 +896,17 @@ Formato:
 {"data": "AAAA-MM-DD", "medico": "Nome do Médico ou Clínica", "tipo_documento": "Exame", "resumo": "...", "parametros": {"Hemoglobina": {"valor": 14.2, "unidade": "g/dL", "ref_min": 12.0, "ref_max": 18.0}}}
 """
 
-PROMPT_ROTULO = """Aja como um nutrólogo veterinário. Leia esta imagem do rótulo de uma ração para pets.
+def montar_prompt_exame(texto=None):
+    """texto=None: a IA recebe a imagem anexa; texto=str: a IA recebe o texto extraído (PDF/OCR)."""
+    if texto is None:
+        origem = ("O documento está na IMAGEM anexa. Leia a imagem diretamente, linha por linha, "
+                  "olhando também o cabeçalho (data da coleta, clínica/médico) e o rodapé.")
+    else:
+        origem = ("TEXTO EXTRAÍDO do documento (via PDF/OCR; as colunas podem vir embaralhadas, "
+                  "então use o contexto de cada linha):\n" + texto)
+    return PROMPT_EXTRACAO_EXAME.replace("<<ORIGEM>>", origem)
+
+PROMPT_ROTULO = """Aja como um nutrólogo veterinário. Leia esta imagem do rótulo de uma ração para pets, com atenção ao quadro "NÍVEIS DE GARANTIA" (também chamado "COMPOSIÇÃO GARANTIDA" ou "GUARANTEED ANALYSIS").
 Retorne EXCLUSIVAMENTE um JSON com esta estrutura:
 {
   "marca": "Nome da marca ou linha (ex: Royal Canin Renal)",
@@ -827,14 +917,63 @@ Retorne EXCLUSIVAMENTE um JSON com esta estrutura:
   "sodio_percentual": 0.0,
   "calcio_percentual": 0.0,
   "ingredientes_principais": "Lista curta dos 3 primeiros ingredientes",
-  "indicacao": "Se houver (ex: Filhotes, Renal, Obesidade)"
+  "indicacao": "Se houver (ex: Filhotes, Renal, Obesidade)",
+  "trechos_lidos": {
+    "proteina_bruta_percentual": "linha exata do rótulo de onde veio o número, ou null",
+    "extrato_etereo_percentual": "linha exata do rótulo, ou null",
+    "fosforo_percentual": "linha exata do rótulo, ou null",
+    "sodio_percentual": "linha exata do rótulo, ou null",
+    "calcio_percentual": "linha exata do rótulo, ou null"
+  }
 }
-Use os valores MÍNIMOS/MÁXIMOS dos Níveis de Garantia como estão impressos. Se o rótulo trouxer g/kg ou mg/kg, converta para % (10 g/kg = 1 %; 1000 mg/kg = 0,1 %).
-Se a imagem não for de um rótulo ou algum valor NÃO estiver impresso, use null (nunca 0.0) para números e "Não identificado" para textos."""
+Regras:
+- Leia cada linha pelo NOME do nutriente e não confunda: Proteína Bruta não é Matéria Mineral/Cinzas nem Fibra Bruta; Extrato Etéreo (também "gordura bruta", "matéria graxa", "EE" ou "extrato etéreo em hidrólise ácida") não é Umidade.
+- Use os valores dos Níveis de Garantia como estão impressos. Se o mesmo nutriente tiver mínimo e máximo, use o MÍNIMO.
+- Se o rótulo trouxer g/kg ou mg/kg, converta para % (10 g/kg = 1 %; 1000 mg/kg = 0,1 %).
+- Se a imagem não for de um rótulo, se o quadro de garantia não estiver visível/legível, ou se algum valor NÃO estiver impresso, use null (nunca 0.0) para números e "Não identificado" para textos. Nunca estime nem invente.
+- Em "trechos_lidos", copie literalmente a linha do rótulo usada para cada número (ou null)."""
 
 DIETA_VAZIA = {"marca": "", "tipo": "Seca", "proteina_bruta_percentual": 0.0, "extrato_etereo_percentual": 0.0,
                "fosforo_percentual": 0.0, "sodio_percentual": 0.0, "calcio_percentual": 0.0,
                "ingredientes_principais": "", "indicacao": ""}
+
+# ==========================================
+# LEITURA DA FOTO DO EXAME (imagem direto na IA; OCR só como reserva)
+# ==========================================
+def _ler_exame_por_visao(imagem):
+    """O Gemini enxerga a tabela inteira (colunas, linhas, referências) — muito mais confiável do que
+    o OCR, que embaralha colunas e é a principal causa de valores trocados."""
+    resp = _gemini_generate([montar_prompt_exame(None), _foto_para_part(imagem)],
+                            types.GenerateContentConfig(response_mime_type="application/json"))
+    return _carregar_json(resp.text)
+
+def ler_exame_com_ia(arquivo, imagem, usar_visao=True):
+    """Foto -> dict com data, médico, tipo, resumo e parâmetros já padronizados.
+    Ordem: 1) visão do Gemini (fotos)  2) OCR local + IA de texto (reserva; também usado em PDFs)."""
+    avisos, dados, origem = [], None, ""
+    eh_pdf = arquivo.type == "application/pdf"
+
+    if not eh_pdf and usar_visao and imagem is not None:
+        try:
+            dados = _ler_exame_por_visao(imagem)
+            origem = "imagem lida diretamente pela IA (visão)"
+        except Exception as e:
+            avisos.append(f"A leitura direta da imagem falhou ({str(e)[:120]}); usei OCR local + IA de texto, "
+                          "que é menos preciso com tabelas.")
+            dados = None
+
+    if dados is None:
+        texto = extrair_texto_pdf(arquivo) if eh_pdf else extrair_texto_imagem(imagem)
+        if not texto.strip():
+            raise ValueError("Não foi possível extrair nenhum texto legível desse arquivo.")
+        dados = executar_ia_com_fallback(montar_prompt_exame(texto[:15000]), json_mode=True, usar_cache=False)
+        origem = "texto do PDF + IA" if eh_pdf else "OCR local + IA de texto"
+
+    if not isinstance(dados, dict):
+        raise ValueError("A IA devolveu um formato inesperado. Tente novamente.")
+    dados["parametros"] = normalizar_parametros(dados.get("parametros", {}))
+    dados["_origem"], dados["_avisos"] = origem, avisos
+    return dados
 
 # ==========================================
 # INICIALIZAÇÃO DE ESTADO E PÁGINA
@@ -858,7 +997,7 @@ with st.sidebar:
     st.markdown("---")
     foto_b64 = perfil_dados.get("foto_base64")
     data_nasc_str = perfil_dados.get("data_nascimento")
-    
+
     if data_nasc_str:
         try:
             data_nasc_val = datetime.datetime.strptime(data_nasc_str, "%Y-%m-%d").date()
@@ -871,27 +1010,27 @@ with st.sidebar:
         st.markdown(
             f'<div style="display: flex; justify-content: center;">'
             f'<img src="data:image/jpeg;base64,{foto_b64}" style="width:180px; height:180px; border-radius:50%; object-fit:cover; border: 3px solid #f0f2f6;">'
-            f'</div><br>', 
+            f'</div><br>',
             unsafe_allow_html=True
         )
     else:
         st.info("Nenhuma foto de perfil cadastrada. Envie uma abaixo!")
 
     data_nasc_input = st.date_input("🎂 Data de Nascimento", value=data_nasc_val, format="DD/MM/YYYY", key="data_nasc_input")
-    
+
     if data_nasc_input and data_nasc_input <= datetime.date.today():
         idade_formatada = calcular_idade(data_nasc_input)
         st.info(f"🎈 **Idade Atual:** {idade_formatada}")
 
     nova_foto = st.file_uploader("Alterar foto de perfil", type=["jpg", "jpeg", "png"])
-    
+
     if st.button("💾 Salvar Perfil", use_container_width=True):
         img_b64 = foto_b64
         if nova_foto:
             img = Image.open(nova_foto)
             img.thumbnail((400, 400))
             img_b64 = image_to_base64(img)
-            
+
         if salvar_perfil(nome_perfil, img_b64, data_nasc_input, raca_input):
             st.success("Perfil atualizado com sucesso!")
             st.rerun()
@@ -921,10 +1060,10 @@ if not (tem_gemini or tem_groq):
 st.markdown("---")
 
 tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
-    "📝 Adicionar Registo", 
-    "🗂️ Histórico", 
-    "⏰ Lembretes", 
-    "📊 Dashboard", 
+    "📝 Adicionar Registo",
+    "🗂️ Histórico",
+    "⏰ Lembretes",
+    "📊 Dashboard",
     "🩺 Consultas",
     "💊 Medicamentos",
     "🥩 Nutrição"
@@ -936,12 +1075,11 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
 with tab1:
     st.markdown("### 📸 Digitalizar Documento")
     nome_paciente = st.text_input("👤 Nome do Paciente / Pet:", value=nome_perfil)
-    
+
     arquivo_upload = st.file_uploader("Arraste a foto ou ficheiro PDF do exame", type=["jpg", "jpeg", "png", "pdf"])
-    
-    texto_extraido = ""
+
     imagem_carregada = None
-    
+
     if arquivo_upload:
         if arquivo_upload.type == "application/pdf":
             st.info(f"📄 Ficheiro PDF carregado: {arquivo_upload.name}")
@@ -953,26 +1091,10 @@ with tab1:
 
     if arquivo_upload and (tem_gemini or tem_groq):
         if st.button("✨ Ler com Inteligência Artificial", use_container_width=True, type="primary"):
-            with st.spinner("Extraindo texto e analisando com a IA..."):
+            with st.spinner("Lendo o documento e organizando os dados..."):
                 try:
-                    if arquivo_upload.type == "application/pdf":
-                        texto_extraido = extrair_texto_pdf(arquivo_upload)
-                    else:
-                        texto_extraido = extrair_texto_imagem(imagem_carregada)
-
-                    if not texto_extraido.strip():
-                        st.warning("Não foi possível extrair nenhum texto legível desse arquivo.")
-                    else:
-                        prompt = PROMPT_EXTRACAO_EXAME.replace("<<TEXTO>>", texto_extraido[:15000])
-                        
-                        resultado_ia = executar_ia_com_fallback(prompt, json_mode=True)
-                        if isinstance(resultado_ia, dict):
-                            resultado_ia["parametros"] = normalizar_parametros(resultado_ia.get("parametros", {}))
-                            st.session_state.dados_ia = resultado_ia
-                        else:
-                            st.error("A IA devolveu um formato inesperado. Tente novamente.")
-                        st.toast("✅ Leitura estruturada concluída!", icon="🤖")
-                        
+                    st.session_state.dados_ia = ler_exame_com_ia(arquivo_upload, imagem_carregada, usar_visao=tem_gemini)
+                    st.toast("✅ Leitura estruturada concluída!", icon="🤖")
                 except Exception as e:
                     st.error(f"Erro no processamento da IA: {e}")
 
@@ -980,9 +1102,22 @@ with tab1:
         st.markdown("<br>", unsafe_allow_html=True)
         with st.container(border=True):
             st.subheader("⚙️ Rever e Confirmar Dados")
-            
+
             dados = st.session_state.dados_ia
-            
+
+            for av in dados.get("_avisos", []):
+                st.warning(av)
+            if dados.get("_origem"):
+                st.caption(f"🔎 Leitura feita por: {dados['_origem']}")
+
+            df_conf = tabela_conferencia(dados.get("parametros", {}), detectar_especie(raca_input))
+            if not df_conf.empty:
+                st.markdown("**Valores lidos** — confira com a foto antes de guardar (para corrigir, edite o JSON abaixo):")
+                st.dataframe(df_conf, hide_index=True, use_container_width=True)
+            elif "exame" in str(dados.get("tipo_documento", "")).lower():
+                st.warning("A IA não encontrou valores numéricos neste exame. Confira a nitidez e o enquadramento "
+                           "da foto, ou preencha os parâmetros no JSON abaixo.")
+
             data_padrao = parse_data(dados.get("data", "")) or datetime.date.today()
 
             with st.form("form_confirmacao"):
@@ -991,23 +1126,23 @@ with tab1:
                     data_final = st.date_input("🗓️ Data do Registo", value=data_padrao, format="DD/MM/YYYY")
                 with col_tipo:
                     tipo_final = st.text_input("📄 Tipo de Documento", value=dados.get("tipo_documento", ""))
-                
+
                 medico_final = st.text_input("👨‍⚕️ Médico / Clínica", value=dados.get("medico", ""))
                 resumo_final = st.text_area("📝 Resumo / Medicamentos", value=dados.get("resumo", ""), height=100)
-                
+
                 parametros_extraidos = dados.get("parametros", {})
                 parametros_str = json.dumps(parametros_extraidos, ensure_ascii=False, indent=2)
                 parametros_finais_txt = st.text_area("📊 Parâmetros Numéricos (JSON)", value=parametros_str, help="Corrija se a IA errou algum número.")
-                
+
                 confirmar = st.form_submit_button("☁️ Guardar na Nuvem", use_container_width=True)
-                
+
                 if confirmar:
                     try:
                         parametros_finais = normalizar_parametros(json.loads(parametros_finais_txt))
                     except Exception:
                         parametros_finais = {}
                         st.toast("JSON dos parâmetros inválido: registo guardado sem valores numéricos.", icon="⚠️")
-                        
+
                     if salvar_registro(nome_paciente, str(data_final), medico_final, tipo_final, resumo_final, parametros_finais):
                         st.session_state.dados_ia = None
                         st.toast("Registo guardado com sucesso!", icon="🎉")
@@ -1022,7 +1157,7 @@ def modal_editar_registro(row, idx):
 
     with st.form(key=f"form_edit_modal_{row['id']}_{idx}"):
         col_m1, col_m2 = st.columns(2)
-        
+
         with col_m1:
             nova_data = st.date_input("🗓️ Data do Documento", value=data_padrao_edit, format="DD/MM/YYYY", key=f"md_{row['id']}_{idx}")
             novo_tipo = st.text_input("📄 Tipo de Documento", value=str(row['tipo_documento']), key=f"mt_{row['id']}_{idx}")
@@ -1031,7 +1166,7 @@ def modal_editar_registro(row, idx):
             novo_medico = st.text_input("👨‍⚕️ Médico / Clínica", value=str(row['medico']), key=f"mm_{row['id']}_{idx}")
 
         novo_resumo = st.text_area("📝 Resumo / Detalhes", value=str(row['resumo']), height=120, key=f"mr_{row['id']}_{idx}")
-        
+
         params_atuais = row.get("parametros", {})
         if isinstance(params_atuais, str):
             try:
@@ -1047,15 +1182,15 @@ def modal_editar_registro(row, idx):
         col_f1, col_f2 = st.columns([1, 1])
         with col_f1:
             btn_salvar_edit = st.form_submit_button("💾 Guardar Alterações", use_container_width=True, type="primary")
-        
+
         if btn_salvar_edit:
             try:
                 novos_params = json.loads(novos_params_txt)
             except Exception:
                 novos_params = params_atuais
-            
+
             data_formatada_salvar = nova_data.isoformat()
-            
+
             sucesso = atualizar_registro(
                 id_registro=row['id'],
                 paciente=row['paciente'],
@@ -1065,7 +1200,7 @@ def modal_editar_registro(row, idx):
                 resumo=novo_resumo,
                 parametros=novos_params
             )
-            
+
             if sucesso:
                 st.toast("Registo atualizado com sucesso!", icon="✅")
                 st.rerun()
@@ -1073,10 +1208,10 @@ def modal_editar_registro(row, idx):
 
 with tab2:
     df = carregar_historico()
-    
+
     if not df.empty and "paciente" in df.columns:
         pacientes = sorted([str(p).strip() for p in df["paciente"].dropna().unique() if str(p).strip()])
-        
+
         if not pacientes:
             st.warning("Nenhum paciente/pet válido foi encontrado no histórico.")
         else:
@@ -1087,12 +1222,12 @@ with tab2:
                 busca = st.text_input("🔍 Procurar:")
             with col_filtro3:
                 ordem_ordem = st.selectbox("⏳ Ordem:", ["Cronológica (Mais antigo)", "Recentes Primeiro"])
-                
+
             ordem_asc = (ordem_ordem == "Cronológica (Mais antigo)")
-            
+
             df['data_dt'] = converter_coluna_data(df['data'])
             df_filtrado = df[df["paciente"].astype(str) == paciente_sel].sort_values(by="data_dt", ascending=ordem_asc)
-            
+
             if busca:
                 df_filtrado = df_filtrado[
                     df_filtrado['medico'].astype(str).str.contains(busca, case=False, na=False) |
@@ -1104,12 +1239,12 @@ with tab2:
             col_met1, col_met2, col_met3 = st.columns(3)
             col_met1.metric("Registos", len(df_filtrado))
             col_met2.metric("Locais/Clínicas", df_filtrado['medico'].nunique())
-            
+
             df_csv = df_filtrado.drop(columns=['data_dt'], errors='ignore').copy()
             df_csv['data'] = df_csv['data'].map(formatar_data_br)
             csv = df_csv.to_csv(index=False).encode('utf-8')
             json_backup = gerar_backup_json(df.drop(columns=['data_dt'], errors='ignore'))
-            
+
             with col_met3:
                 st.download_button(
                     label="📥 Baixar CSV",
@@ -1126,7 +1261,7 @@ with tab2:
                         mime="application/json",
                         use_container_width=True
                     )
-                
+
             st.markdown("---")
 
             if df_filtrado.empty:
@@ -1136,19 +1271,19 @@ with tab2:
                     data_formatada = formatar_data_br(row['data'])
 
                     with st.container(border=True):
-                        col_texto, col_botoes = st.columns([5, 2]) 
-                        
+                        col_texto, col_botoes = st.columns([5, 2])
+
                         with col_texto:
                             st.subheader(f"🗓️ {data_formatada} - {row['tipo_documento']}")
                             st.markdown(f"**🏥 Clínica/Médico:** {row['medico']}")
                             st.markdown(f"**📝 Detalhes:** {row['resumo']}")
-                            
+
                         with col_botoes:
-                            st.write("") 
+                            st.write("")
                             if st.button("✏ Editar", key=f"btn_modal_edit_{row['id']}_{idx}"):
                                 modal_editar_registro(row, idx)
 
-                            st.write("") 
+                            st.write("")
 
                             key_chk = f"chk_{row['id']}_{idx}"
                             key_btn = f"excluir_{row['id']}_{idx}"
@@ -1160,7 +1295,7 @@ with tab2:
                                         st.rerun()
                                 else:
                                     st.warning("Marque 'Confirmar' 👇")
-                                    
+
                             st.checkbox("Confirmar", key=key_chk)
 
     else:
@@ -1176,13 +1311,13 @@ with tab3:
     with st.container(border=True):
         with st.form("form_lembrete"):
             item = st.text_input("O que o pet precisa? (Ex: Coleira Seresto, Vacina V10)")
-            
+
             col_d, col_h = st.columns(2)
             with col_d:
                 data_lembrete = st.date_input("🗓️ Data", value=datetime.date.today(), format="DD/MM/YYYY")
             with col_h:
                 hora_lembrete = st.time_input("⏰ Horário", value=datetime.time(12, 0))
-                
+
             notas = st.text_area("📝 Observações (Ex: Dar com a ração)")
 
             salvar_lembrete = st.form_submit_button("Criar Lembrete 🔔", use_container_width=True)
@@ -1190,16 +1325,16 @@ with tab3:
         if salvar_lembrete:
             if item:
                 salvar_registro(nome_perfil, str(data_lembrete), "Veterinário / Casa", f"Lembrete: {item}", notas, {})
-                
+
                 titulo = urllib.parse.quote(f"🐶 Cuidar do {nome_perfil}: {item}")
                 detalhes = urllib.parse.quote(notas)
-                
+
                 data_str = data_lembrete.strftime("%Y%m%d")
                 hora_str = hora_lembrete.strftime("%H%M%S")
                 inicio = f"{data_str}T{hora_str}"
-                
+
                 link_gcal = f"https://www.google.com/calendar/render?action=TEMPLATE&text={titulo}&dates={inicio}/{inicio}&details={detalhes}"
-                
+
                 st.toast("Lembrete salvo no histórico!", icon="✅")
                 st.info("Registo guardado! Clique no botão abaixo para ativar o alarme no seu telemóvel:")
                 st.markdown(f"""
@@ -1461,7 +1596,7 @@ with tab4:
 with tab5:
     st.markdown("### 🩺 Histórico de Consultas Veterinárias")
     st.write("Registe o que foi falado nas consultas e gere um resumo inteligente com a IA (Consultas, Exames e Medicações).")
-    
+
     with st.container(border=True):
         st.subheader("➕ Registar Nova Consulta")
         with st.form("form_consulta"):
@@ -1470,10 +1605,10 @@ with tab5:
                 data_consulta = st.date_input("🗓️ Data da Consulta", value=datetime.date.today(), format="DD/MM/YYYY")
             with col_c2:
                 medico_consulta = st.text_input("👨‍⚕️ Veterinário / Clínica", value="Dr. Veterinário")
-            
+
             detalhes_consulta = st.text_area("📝 O que foi dito na consulta?", height=120)
             btn_salvar_consulta = st.form_submit_button("💾 Guardar Consulta", use_container_width=True)
-            
+
             if btn_salvar_consulta:
                 if detalhes_consulta.strip():
                     if salvar_registro(nome_perfil, str(data_consulta), medico_consulta, "Consulta", detalhes_consulta, {}):
@@ -1486,69 +1621,69 @@ with tab5:
     df_todas = carregar_historico()
     if not df_todas.empty:
         df_todas["_data_dt"] = converter_coluna_data(df_todas["data"])
-    
+
     if not df_todas.empty:
         df_consultas = df_todas[
-            (df_todas["paciente"] == nome_perfil) & 
+            (df_todas["paciente"] == nome_perfil) &
             (df_todas["tipo_documento"].str.contains("Consulta", case=False, na=False))
         ].sort_values(by="_data_dt", ascending=False)
-        
+
         if not df_consultas.empty:
             st.subheader(f"📋 Registo das Consultas ({len(df_consultas)})")
             for idx, row in df_consultas.iterrows():
                 data_formatada = formatar_data_br(row['data'])
-                    
+
                 with st.expander(f"🗓️ {data_formatada} — {row['medico']}"):
                     st.markdown(f"**Relato:** {row['resumo']}")
-            
+
             st.markdown("<br>", unsafe_allow_html=True)
             st.markdown("### 🤖 Gerar Relatório Completo (IA)")
             st.write("A IA vai ler **Consultas**, **Exames Numéricos** e a aba de **Medicamentos** para criar o panorama geral.")
-            
+
             if st.button("✨ Gerar/Atualizar Resumo do Histórico", type="primary", use_container_width=True):
                 if tem_gemini or tem_groq:
                     with st.spinner("A analisar o perfil, exames, medicações e histórico com a IA..."):
                         try:
                             df_pet_completo = df_todas[df_todas["paciente"] == nome_perfil].sort_values(by="_data_dt", ascending=True)
-                            
+
                             texto_historico = ""
                             for _, r in df_pet_completo.iterrows():
                                 dt_fmt = formatar_data_br(r['data'])
-                                    
+
                                 texto_historico += f"- Data: {dt_fmt} | Tipo: {r['tipo_documento']} | Vet/Clínica: {r['medico']}\n"
                                 texto_historico += f"  Detalhes/Doses: {r['resumo']}\n"
-                                
+
                                 params = r.get("parametros")
                                 if isinstance(params, str):
                                     try:
                                         params = json.loads(params)
                                     except Exception:
                                         params = {}
-                                
+
                                 if isinstance(params, dict) and len(params) > 0:
                                     texto_historico += f"  Parâmetros do Exame: {resumir_parametros(params)}\n"
                                 texto_historico += "\n"
-                            
+
                             idade_pet = calcular_idade(data_nasc_input) if 'data_nasc_input' in locals() and data_nasc_input else "idade desconhecida"
                             raca_pet = raca_input if 'raca_input' in locals() and raca_input else "espécie desconhecida"
 
                             prompt_resumo = f"""
                             Você é um médico veterinário experiente. Analise o seguinte histórico médico do paciente e crie um relatório clínico geral, claro e estruturado.
-                            
+
                             🐶 DADOS DO PACIENTE:
                             - Nome: {nome_perfil}
                             - Espécie/Raça: {raca_pet}
                             - Idade Atual: {idade_pet}
-                            
+
                             🏥 HISTÓRICO MÉDICO REGISTADO:
                             {texto_historico}
-                            
-                            Com base nestes dados, crie um resumo do estado de saúde geral do paciente. 
+
+                            Com base nestes dados, crie um resumo do estado de saúde geral do paciente.
                             Avalie a evolução dos exames tendo em conta os parâmetros ideais esperados para a raça ({raca_pet}) e a idade ({idade_pet}).
                             Destaque os principais pontos de atenção, alertas para parâmetros anormais e sugira recomendações gerais de acompanhamento.
                             Formate a resposta de forma bonita e profissional usando Markdown.
                             """
-                            
+
                             st.session_state.resumo_consultas = executar_ia_com_fallback(prompt_resumo, json_mode=False)
                             st.toast("Relatório completo gerado!", icon="🩺")
                         except Exception as e:
@@ -1566,7 +1701,7 @@ with tab5:
 with tab6:
     st.markdown("### 💊 Gestão de Medicamentos")
     st.write("Adicione remédios contínuos, desparasitantes ou tratamentos temporários para o pet.")
-    
+
     with st.container(border=True):
         st.subheader("➕ Adicionar Medicamento / Tratamento")
         with st.form("form_medicamento"):
@@ -1585,7 +1720,7 @@ with tab6:
                 duracao = st.text_input("⏳ Duração do Tratamento:", placeholder="Ex: 7 dias, Contínuo, Anual")
 
             obs_med = st.text_area("📝 Instruções / Observações:", placeholder="Ex: Dar com o alimento, conservar na frigorífico.")
-            
+
             btn_salvar_med = st.form_submit_button("💊 Guardar Medicamento", use_container_width=True)
 
             if btn_salvar_med:
@@ -1599,13 +1734,13 @@ with tab6:
 
     st.markdown("---")
     st.subheader(f"📋 Tratamentos Registados ({nome_perfil})")
-    
+
     df_meds = carregar_historico()
     if not df_meds.empty:
         df_meds["_data_dt"] = converter_coluna_data(df_meds["data"])
     if not df_meds.empty:
         df_meds_filtrado = df_meds[
-            (df_meds["paciente"] == nome_perfil) & 
+            (df_meds["paciente"] == nome_perfil) &
             (df_meds["tipo_documento"].str.contains("Medicamento", case=False, na=False))
         ].sort_values(by="_data_dt", ascending=False)
 
@@ -1637,42 +1772,15 @@ with tab6:
 # ==========================================
 CAMPOS_NUTRI = ["proteina_bruta_percentual", "extrato_etereo_percentual", "fosforo_percentual",
                 "sodio_percentual", "calcio_percentual"]
-
-def _erro_transitorio(e):
-    t = str(e).lower()
-    if "resource_exhausted" in t or "quota" in t:      # cota esgotada: repetir não adianta
-        return False
-    return any(s in t for s in ("client has been closed", "503", "429", "unavailable",
-                                "overloaded", "timeout", "timed out", "connection"))
-
-def _gemini_generate(contents, config=None, tentativas=3):
-    """Chama o Gemini com um cliente NOVO e MANTIDO VIVO durante toda a chamada.
-    (O erro 'client has been closed' acontece quando o Client é criado e usado numa
-    única linha: o Python o descarta, o __del__ fecha a conexão e a requisição falha.)"""
-    ultimo_erro = None
-    for i in range(tentativas):
-        api_key = st.secrets.get("GEMINI_API_KEY")
-        if not api_key:
-            raise ValueError("Chave GEMINI_API_KEY não encontrada nos Secrets.")
-        client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=90_000))
-        try:
-            return client.models.generate_content(model=_modelo_gemini(), contents=contents, config=config)
-        except Exception as e:
-            ultimo_erro = e
-            if not _erro_transitorio(e) or i == tentativas - 1:
-                raise
-            time.sleep(1.5 * (i + 1))
-        finally:
-            try:
-                client.close()
-            except Exception:
-                pass
-    raise ultimo_erro
+NOMES_CAMPOS_NUTRI = {"proteina_bruta_percentual": "Proteína bruta", "extrato_etereo_percentual": "Extrato etéreo (gordura)",
+                      "fosforo_percentual": "Fósforo", "sodio_percentual": "Sódio", "calcio_percentual": "Cálcio"}
+# nome gravado em "parametros" -> é a ordem em que aparecem no gráfico
+NUTRIENTES_DIETA = ["Proteína Bruta", "Gordura (Extrato Etéreo)", "Fósforo", "Sódio", "Cálcio"]
 
 def _preparar_foto_rotulo(imagem_bytes):
-    """Corrige a rotação EXIF das fotos de celular e reduz o tamanho."""
+    """Corrige a rotação EXIF das fotos de celular e limita o tamanho (sem perder o texto pequeno)."""
     img = ImageOps.exif_transpose(Image.open(BytesIO(imagem_bytes))).convert("RGB")
-    img.thumbnail((1600, 1600))
+    img.thumbnail((2400, 2400))
     return img
 
 def _sanear_rotulo(d):
@@ -1686,7 +1794,7 @@ def _faltando_rotulo(d):
     return [c for c in CAMPOS_NUTRI if not para_numero(d.get(c))]
 
 def _ler_rotulo_por_visao(img):
-    resp = _gemini_generate([PROMPT_ROTULO, img],
+    resp = _gemini_generate([PROMPT_ROTULO, _foto_para_part(img)],
                             types.GenerateContentConfig(response_mime_type="application/json"))
     return _carregar_json(resp.text)
 
@@ -1700,12 +1808,10 @@ def _ler_rotulo_por_ocr(img):
     return executar_ia_com_fallback(prompt, json_mode=True)
 
 def _prompt_pesquisa_rotulo(marca, tipo, indicacao, faltantes):
-    nomes = {"proteina_bruta_percentual": "proteína bruta", "extrato_etereo_percentual": "extrato etéreo (gordura)",
-             "fosforo_percentual": "fósforo", "sodio_percentual": "sódio", "calcio_percentual": "cálcio"}
     return (
         f"Pesquise na internet (site oficial do fabricante ou lojas confiáveis) os NÍVEIS DE GARANTIA da ração "
         f"'{marca}' (tipo: {tipo}; indicação: {indicacao or 'n/d'}). "
-        f"Preciso apenas de: {', '.join(nomes[c] for c in faltantes)}. "
+        f"Preciso apenas de: {', '.join(NOMES_CAMPOS_NUTRI[c].lower() for c in faltantes)}. "
         "Use os valores mínimos/máximos como publicados, em %. Se não encontrar com segurança, use null — nunca invente. "
         'Responda SOMENTE com JSON: {"' + '": 0.0, "'.join(faltantes) + '": 0.0, "fonte": "site consultado"}'
     )
@@ -1766,12 +1872,13 @@ def pesquisar_rotulo_na_internet(marca, tipo, indicacao, faltantes):
             notas.append(f"Pesquisa via {nome} falhou ({motivo}).")
     raise RuntimeError(" ".join(notas) or "Nenhuma chave de IA disponível para pesquisar.")
 
-def analisar_rotulo_com_ia(imagem_bytes, pesquisar_web=True):
+def analisar_rotulo_com_ia(imagem_bytes, pesquisar_web=True, usar_cache=True):
     """1) lê a foto (visão; se falhar, OCR+texto)  2) se faltar campo, pesquisa na internet.
-    O resultado fica em cache: mesma foto = zero chamadas novas."""
+    Só leituras COMPLETAS e sem falhas entram no cache: antes, uma leitura incompleta (ou com a IA
+    fora do ar) ficava guardada e voltava igual a cada clique, sem chance de tentar de novo."""
     chave = _chave_cache(PROMPT_ROTULO, True, f"{hashlib.sha256(imagem_bytes).hexdigest()}|web={pesquisar_web}")
     cache = _cache_ia()
-    if chave in cache:
+    if usar_cache and chave in cache:
         return copy.deepcopy(cache[chave])
 
     img = _preparar_foto_rotulo(imagem_bytes)
@@ -1786,7 +1893,7 @@ def analisar_rotulo_com_ia(imagem_bytes, pesquisar_web=True):
         raise ValueError("A IA devolveu um formato inesperado para o rótulo.")
     dados = _sanear_rotulo(dados)
 
-    dados["_fontes"] = []
+    dados["_fontes"], dados["_campos_web"] = [], []
     faltantes = _faltando_rotulo(dados)
     marca = str(dados.get("marca") or "")
     if pesquisar_web and faltantes and marca and "identificado" not in marca.lower():
@@ -1798,20 +1905,76 @@ def analisar_rotulo_com_ia(imagem_bytes, pesquisar_web=True):
                 v = para_numero((achados or {}).get(c))
                 if v and 0 < v <= 100:
                     dados[c] = v
+                    dados["_campos_web"].append(c)
             dados["_fontes"] = fontes
             origem += "+web"
         except Exception as e:
             avisos.append(f"A pesquisa na internet falhou: {str(e)[:160]}")
     dados["_origem"] = origem
-    dados["_avisos"] = avisos
+
+    completo = not _faltando_rotulo(dados) and not avisos
     if _faltando_rotulo(dados):
-        dados["_avisos"].append("Alguns níveis de garantia não foram encontrados — preencha à mão.")
-    _guardar_cache(chave, dados)
+        avisos.append("Alguns níveis de garantia não foram encontrados — preencha à mão (campos em 0 não são salvos).")
+    dados["_avisos"] = avisos
+    if completo:
+        _guardar_cache(chave, dados)
     return dados
 
 
 def _num_dieta(valor):
     return float(para_numero(valor) or 0.0)
+
+def _marca_do_resumo(resumo):
+    m = re.match(r"\s*Ração:\s*(.+?)\s*\(", str(resumo))
+    return m.group(1) if m else ""
+
+def montar_df_dietas(df_dietas):
+    """Uma linha por data x nutriente. Valores 0/ausentes (campo não lido) ficam de fora do gráfico."""
+    linhas = []
+    for _, rd in df_dietas.iterrows():
+        data = rd.get("_data_dt")
+        if data is None or pd.isna(data):
+            continue
+        marca = _marca_do_resumo(rd.get("resumo"))
+        for nome, bruto in _como_dict(rd.get("parametros")).items():
+            v, _u, _a, _b = extrair_valor_param(bruto)
+            if v is not None and v > 0:
+                linhas.append({"data": data, "param": nome, "valor": v, "marca": marca})
+    return pd.DataFrame(linhas, columns=["data", "param", "valor", "marca"])
+
+def construir_fig_dietas(df_ev):
+    """1 dieta -> barras com os níveis de garantia; 2+ dietas -> evolução de cada nutriente no tempo."""
+    params = set(df_ev["param"])
+    presentes = [n for n in NUTRIENTES_DIETA if n in params] or sorted(params)
+    fundo = dict(plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)")
+
+    if df_ev["data"].nunique() == 1:
+        valores = [float(df_ev[df_ev["param"] == n].sort_values("data")["valor"].iloc[-1]) for n in presentes]
+        fig = go.Figure(go.Bar(
+            x=presentes, y=valores, text=[f"{v:g}%" for v in valores], textposition="outside",
+            marker_color="#2E86C1", hovertemplate="%{x}<br>%{y}%<extra></extra>",
+        ))
+        fig.update_layout(height=320, margin=dict(l=10, r=10, t=30, b=10),
+                          yaxis=dict(title="% no produto", showgrid=True, gridcolor="rgba(200,200,200,0.2)"), **fundo)
+        return fig
+
+    colunas = 3
+    n_linhas = max(1, math.ceil(len(presentes) / colunas))
+    fig = make_subplots(rows=n_linhas, cols=colunas, subplot_titles=[f"{n} (%)" for n in presentes],
+                        vertical_spacing=0.2 if n_linhas > 1 else 0.1, horizontal_spacing=0.08)
+    for i, n in enumerate(presentes):
+        r, c = divmod(i, colunas)
+        gd = df_ev[df_ev["param"] == n].sort_values("data")
+        fig.add_trace(go.Scatter(
+            x=gd["data"], y=gd["valor"], mode="lines+markers", showlegend=False,
+            customdata=gd["marca"].tolist(), line=dict(color="#2E86C1", width=3), marker=dict(size=8, color="#1B4F72"),
+            hovertemplate="%{x|%d/%m/%Y}<br>%{y}%<br>%{customdata}<extra></extra>",
+        ), row=r + 1, col=c + 1)
+    fig.update_xaxes(tickformat="%d/%m/%y", nticks=3, showgrid=False)
+    fig.update_yaxes(showgrid=True, gridcolor="rgba(200,200,200,0.2)")
+    fig.update_annotations(font_size=12)
+    fig.update_layout(height=max(280, 260 * n_linhas), margin=dict(l=10, r=10, t=40, b=10), **fundo)
+    return fig
 
 
 with tab7:
@@ -1840,14 +2003,20 @@ with tab7:
     with col_ia:
         if foto_upload is not None:
             st.image(foto_upload, caption="Rótulo Carregado", use_container_width=True)
+            st.caption("💡 Dica: fotografe de frente, bem iluminado, com o quadro de *Níveis de Garantia* nítido e sem reflexo.")
             if tem_gemini or tem_groq:
                 buscar_web = st.checkbox("🌐 Completar com pesquisa na internet", value=tem_gemini, disabled=not tem_gemini,
                                          help="Se a foto não mostrar algum nível de garantia, a IA pesquisa o produto na web.")
-                if st.button("🧠 Ler rótulo com IA", type="primary", use_container_width=True):
+                c_ler, c_reler = st.columns(2)
+                ler_rotulo = c_ler.button("🧠 Ler rótulo com IA", type="primary", use_container_width=True)
+                reler_rotulo = c_reler.button("🔁 Ler de novo", use_container_width=True,
+                                              help="Ignora o resultado guardado desta foto e consulta a IA outra vez.")
+                if ler_rotulo or reler_rotulo:
                     with st.spinner("A ler o rótulo e a pesquisar o que faltar..."):
                         try:
                             st.session_state["dados_dieta_temp"] = analisar_rotulo_com_ia(
-                                foto_upload.getvalue(), pesquisar_web=bool(buscar_web and tem_gemini))
+                                foto_upload.getvalue(), pesquisar_web=bool(buscar_web and tem_gemini),
+                                usar_cache=not reler_rotulo)
                         except Exception as e:
                             st.error(f"Erro ao analisar a imagem: {e}")
             else:
@@ -1866,9 +2035,20 @@ with tab7:
             st.subheader("⚙️ Rever e Confirmar a Dieta")
             for av in dados_d.get("_avisos", []):
                 st.warning(av)
-            if dados_d.get("_agente_web"):
-                st.caption(f"🌐 Parte dos valores veio da internet (pesquisa via {dados_d['_agente_web']}) — confira antes de guardar."
-                           + (" Fontes: " + " · ".join(f"[{t}]({u})" for t, u in dados_d.get("_fontes", [])) if dados_d.get("_fontes") else ""))
+            campos_web = dados_d.get("_campos_web") or []
+            if campos_web:
+                st.caption(
+                    f"🌐 Preenchidos pela internet (pesquisa via {dados_d.get('_agente_web', '—')}): "
+                    + ", ".join(NOMES_CAMPOS_NUTRI[c].lower() for c in campos_web) + " — confira antes de guardar."
+                    + (" Fontes: " + " · ".join(f"[{t}]({u})" for t, u in dados_d.get("_fontes", [])) if dados_d.get("_fontes") else "")
+                )
+            trechos = dados_d.get("trechos_lidos")
+            if isinstance(trechos, dict) and any(trechos.get(c) for c in CAMPOS_NUTRI):
+                with st.expander("🔎 Linhas que a IA leu no rótulo (confira com a foto)"):
+                    for c in CAMPOS_NUTRI:
+                        if trechos.get(c):
+                            st.markdown(f"- **{NOMES_CAMPOS_NUTRI[c]}:** {trechos[c]}")
+            st.caption("Campos deixados em 0 não são salvos (ficam como “n/d” e não entram no gráfico).")
             with st.form("form_dieta"):
                 c1, c2 = st.columns(2)
                 marca = c1.text_input("🍲 Marca / Linha", value="" if "identificado" in marca_ia.lower() else marca_ia)
@@ -1889,16 +2069,14 @@ with tab7:
                 if not marca.strip():
                     st.warning("Informe a marca/linha da ração.")
                 else:
-                    parametros_dieta = {
-                        "Proteína Bruta": {"valor": prot, "unidade": "%"},
-                        "Gordura (Extrato Etéreo)": {"valor": gord, "unidade": "%"},
-                        "Fósforo": {"valor": fosf, "unidade": "%"},
-                        "Sódio": {"valor": sodio, "unidade": "%"},
-                        "Cálcio": {"valor": calcio, "unidade": "%"},
-                    }
+                    campos_dieta = {"Proteína Bruta": prot, "Gordura (Extrato Etéreo)": gord, "Fósforo": fosf,
+                                    "Sódio": sodio, "Cálcio": calcio}
+                    # só salva o que foi realmente informado: 0 = "não lido", e não "0 % de proteína"
+                    parametros_dieta = {n: {"valor": v, "unidade": "%"} for n, v in campos_dieta.items() if v and v > 0}
+                    fmt = lambda v: f"{v:g}%" if v and v > 0 else "n/d"
                     resumo_dieta = (
-                        f"Ração: {marca} ({tipo_racao}) | Proteína {prot:g}% | Gordura {gord:g}% | Fósforo {fosf:g}% | "
-                        f"Sódio {sodio:g}% | Cálcio {calcio:g}% | Indicação: {indicacao or '—'} | Ingredientes: {ingredientes or '—'}"
+                        f"Ração: {marca} ({tipo_racao}) | Proteína {fmt(prot)} | Gordura {fmt(gord)} | Fósforo {fmt(fosf)} | "
+                        f"Sódio {fmt(sodio)} | Cálcio {fmt(calcio)} | Indicação: {indicacao or '—'} | Ingredientes: {ingredientes or '—'}"
                     )
                     if salvar_registro(paciente_nutri, data_dieta.isoformat(), "Rótulo da ração", "Nutrição", resumo_dieta, parametros_dieta):
                         st.session_state.pop("dados_dieta_temp", None)
@@ -1924,28 +2102,15 @@ with tab7:
         df_dietas["_data_dt"] = converter_coluna_data(df_dietas["data"])
         df_dietas = df_dietas.sort_values("_data_dt", ascending=False)
 
-        if len(df_dietas) >= 2:
-            linhas_ev = []
-            for _, rd in df_dietas.iterrows():
-                for nome_p, bruto in _como_dict(rd.get("parametros")).items():
-                    v, _, _, _ = extrair_valor_param(bruto)
-                    if v is not None and rd["_data_dt"] is not pd.NaT:
-                        linhas_ev.append({"data": rd["_data_dt"], "param": nome_p, "valor": v})
-            df_ev = pd.DataFrame(linhas_ev)
-            if not df_ev.empty:
-                st.markdown("#### 📈 Evolução dos níveis de garantia")
-                nomes_ev = ["Proteína Bruta", "Gordura (Extrato Etéreo)", "Fósforo"]
-                fig_ev = make_subplots(rows=1, cols=3, subplot_titles=[f"{n} (%)" for n in nomes_ev], horizontal_spacing=0.08)
-                for i, n in enumerate(nomes_ev):
-                    gd = df_ev[df_ev["param"] == n].sort_values("data")
-                    fig_ev.add_trace(go.Scatter(
-                        x=gd["data"], y=gd["valor"], mode="lines+markers", showlegend=False,
-                        hovertemplate="%{x|%d/%m/%Y}<br>%{y}%<extra></extra>",
-                    ), row=1, col=i + 1)
-                fig_ev.update_xaxes(tickformat="%d/%m/%y", nticks=3, showgrid=False)
-                fig_ev.update_layout(height=280, margin=dict(l=10, r=10, t=40, b=10),
-                                     plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)")
-                st.plotly_chart(fig_ev, use_container_width=True)
+        df_ev = montar_df_dietas(df_dietas)
+        if df_ev.empty:
+            st.info("As dietas registadas ainda não têm níveis de garantia numéricos para o gráfico.")
+        else:
+            varias_datas = df_ev["data"].nunique() > 1
+            st.markdown("#### 📈 Evolução dos níveis de garantia" if varias_datas else "#### 📊 Níveis de garantia da dieta atual")
+            st.plotly_chart(construir_fig_dietas(df_ev), use_container_width=True)
+            if not varias_datas:
+                st.caption("Guarde outra dieta (com outra data) para ver a evolução ao longo do tempo.")
 
         for pos, (_, rd) in enumerate(df_dietas.iterrows()):
             with st.container(border=True):
