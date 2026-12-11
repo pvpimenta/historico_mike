@@ -586,6 +586,7 @@ _APELIDOS = {
     "Potássio": ["potassio"],
     "SDMA": ["sdma"],
     "Bilirrubina Total": ["bilirrubina total"],
+    "Peso": ["peso", "peso corporal", "peso vivo", "weight"],
 }
 _ALIAS_MAP = {}
 for _nome, _lista in _APELIDOS.items():
@@ -888,7 +889,8 @@ Regras:
 - Se uma linha tiver resultado relativo (%) e absoluto (/µL), crie DOIS itens separados, por exemplo "Neutrófilos Segmentados (%)" e "Neutrófilos Segmentados (absoluto)".
 - Se um valor estiver ilegível ou ausente, OMITA o parâmetro. Nunca invente nem estime.
 - Cada parâmetro: {"valor": número, "unidade": "texto", "ref_min": número ou null, "ref_max": número ou null}. Use ponto como separador decimal e copie o valor exatamente como está no laudo, sem converter unidades. ref_min e ref_max são os valores de referência impressos no próprio laudo; se vier só "até X", use ref_min 0; se o laudo não trouxer referência, use null nos dois.
-- Se o documento não tiver exames numéricos (receita, consulta etc.), use "parametros": {}.
+- PESO: se o cabeçalho trouxer o peso do animal (ex.: "Peso: 32,300 kg em 07/12/2026"), inclua SEMPRE em "parametros", em qualquer tipo de documento: "Peso": {"valor": 32.3, "unidade": "kg", "ref_min": null, "ref_max": null}. Para o Peso (e só para ele) converta gramas em kg.
+- Se o documento não tiver exames numéricos (receita, consulta etc.), "parametros" contém apenas o Peso (quando existir) ou {}.
 - "tipo_documento": Receita, Exame, Atestado, Fatura ou Consulta.
 - "resumo": resumo objetivo com medicamentos (e doses), resultados fora da referência e recomendações.
 
@@ -1390,6 +1392,18 @@ with tab4:
 
                 st.markdown("#### 🩺 Situação atual")
                 st.dataframe(resumo_df.drop(columns=["status"]), hide_index=True, use_container_width=True)
+
+                df_peso = df_ex[df_ex["parametro"] == "Peso"].sort_values("data")
+                if not df_peso.empty:
+                    st.markdown("#### ⚖️ Peso")
+                    fig_peso = go.Figure(go.Scatter(
+                        x=df_peso["data"], y=df_peso["valor"], mode="lines+markers",
+                        line=dict(color="#2E86C1", width=3), marker=dict(size=9),
+                        hovertemplate="%{x|%d/%m/%Y}<br>%{y} kg<extra></extra>"))
+                    fig_peso.update_layout(height=260, margin=dict(l=10, r=10, t=10, b=10),
+                        xaxis=config_eixo_data(df_peso["data"]), yaxis_title="kg",
+                        plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)")
+                    st.plotly_chart(fig_peso, use_container_width=True)
 
                 st.markdown("#### 📈 Evolução de todos os exames")
                 modo_txt = st.radio(
