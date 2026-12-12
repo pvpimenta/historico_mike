@@ -521,6 +521,11 @@ def _chave(txt):
     txt = unicodedata.normalize("NFKD", str(txt)).encode("ascii", "ignore").decode("ascii")
     return re.sub(r"\s+", " ", txt.lower()).strip(" .:;-_")
 
+def _chave_param(txt):
+    """Como _chave, mas '_' vale espaço e espaços em volta de '/' são ignorados
+    (assim 'peso_kg' = 'peso kg' e 'Albumina / Globulina' = 'albumina/globulina')."""
+    return re.sub(r"\s*/\s*", "/", _chave(str(txt).replace("_", " ")))
+
 def para_numero(valor):
     """Converte '12,5', '7.500', '< 0,5', 12 ou '14.2 g/dL' em float (ou None)."""
     if valor is None or isinstance(valor, bool):
@@ -587,22 +592,60 @@ _APELIDOS = {
     "Potássio": ["potassio"],
     "SDMA": ["sdma"],
     "Bilirrubina Total": ["bilirrubina total"],
-    "Peso": ["peso", "peso corporal", "peso vivo", "weight"],
+    # --- acompanhamento (receitas, consultas, aferições) ---
+    "Peso": ["peso", "peso corporal", "peso vivo", "weight", "peso kg"],
+    "Pressão Arterial Sistólica": ["pressao arterial sistolica", "pressao sistolica", "pas", "sistolica"],
+    "Pressão Arterial Diastólica": ["pressao arterial diastolica", "pressao diastolica", "pad", "diastolica"],
+    "Pressão Arterial Média": ["pressao media", "pressao arterial media", "pam"],
+    "Pressão Arterial Máxima": ["pressao maxima", "pressao arterial maxima"],
+    "Pressão Arterial Mínima": ["pressao minima", "pressao arterial minima"],
+    "Temperatura": ["temperatura", "temperatura retal", "temp"],
+    "Frequência Cardíaca": ["frequencia cardiaca", "fc"],
+    "Frequência Respiratória": ["frequencia respiratoria", "fr"],
+    # --- hemograma / bioquímica (variações sem acento etc.) ---
+    "Neutrófilos": ["neutrofilos", "neutrofilos totais"],
+    "Segmentados": ["segmentados", "neutrofilos segmentados"],
+    "Bastonetes": ["bastonetes", "neutrofilos bastonetes"],
+    "Linfócitos": ["linfocitos", "linfocitos totais"],
+    "Monócitos": ["monocitos"],
+    "Eosinófilos": ["eosinofilos"],
+    "Basófilos": ["basofilos"],
+    "Globulina": ["globulina", "globulinas"],
+    "Relação Albumina/Globulina": ["relacao albumina/globulina", "relacao a/g", "relacao albumina globulina", "a/g"],
+    "Cálcio Iônico": ["calcio ionico", "calcio ionizado"],
+    # --- urina ---
+    "pH Urinário": ["ph", "ph urinario", "ph urina"],
+    "Densidade Urinária": ["densidade", "densidade urinaria"],
+    "Volume Urinário (mL)": ["volume", "volume ml", "volume urinario", "volume urinario ml"],
+    "Proteína Urinária": ["proteina urinaria", "proteinas urinarias", "proteina urinaria mg dl",
+                          "proteinas urinarias mg dl", "proteina urinaria g dl", "proteinas urinarias g dl"],
+    "Creatinina Urinária": ["creatinina urinaria", "creatinina urinaria mg dl", "creatinina urinaria g dl"],
+    "Relação Proteína/Creatinina Urinária": ["relacao proteina/creatinina", "relacao proteina creatinina",
+                                             "relacao proteina/creatinina urinaria", "upc", "rpc"],
+    "Hemácias na Urina (por mL)": ["hemacias por ml", "hemacias urinarias"],
+    "Cilindros Hialinos (por campo)": ["cilindros hialinos por cpa", "cilindros hialinos"],
+    "Células Caudadas (por campo)": ["celulas caudadas por cga", "celulas caudadas"],
+    "Células de Transição (por campo)": ["celulas transicionais por cga", "celulas transicionais"],
 }
 _ALIAS_MAP = {}
 for _nome, _lista in _APELIDOS.items():
-    _ALIAS_MAP[_chave(_nome)] = _nome
+    _ALIAS_MAP[_chave_param(_nome)] = _nome
     for _ap in _lista:
-        _ALIAS_MAP[_chave(_ap)] = _nome
+        _ALIAS_MAP[_chave_param(_ap)] = _nome
 
 def normalizar_nome_parametro(nome):
-    """'HGB', 'Hemoglobina (HGB)' e 'hemoglobina' viram todos 'Hemoglobina'."""
+    """'HGB', 'Hemoglobina (HGB)' e 'hemoglobina' viram 'Hemoglobina'; 'peso_kg' vira 'Peso'."""
     original = str(nome).strip()
-    candidatos = [_chave(original), _chave(re.sub(r"\(.*?\)", "", original))]
-    candidatos += [_chave(m) for m in re.findall(r"\((.*?)\)", original)]
+    if re.search(r"\(\s*(%|abs|relat)", original, re.I):
+        candidatos = [_chave_param(original)]          # '(%)' e '(absoluto)' são grandezas diferentes
+    else:
+        candidatos = [_chave_param(original), _chave_param(re.sub(r"\(.*?\)", "", original))]
+        candidatos += [_chave_param(m) for m in re.findall(r"\((.*?)\)", original)]
     for c in candidatos:
         if c in _ALIAS_MAP:
             return _ALIAS_MAP[c]
+    if "_" in original and " " not in original:
+        return original.replace("_", " ").strip().capitalize()      # 'lasap_total_doses' -> 'Lasap total doses'
     return original
 
 # Faixas GENÉRICAS (variam por laboratório; a faixa impressa no laudo sempre prevalece)
@@ -631,6 +674,59 @@ REFERENCIAS_PADRAO = {
     "SDMA": {"cao": (0.0, 14.0), "gato": (0.0, 14.0), "unidade": "µg/dL"},
     "Bilirrubina Total": {"cao": (0.0, 0.6), "gato": (0.0, 0.4), "unidade": "mg/dL"},
 }
+
+# --- Acompanhamento, grupos, parâmetros ignorados e escala de unidades ---
+_PARAMS_ACOMPANHAMENTO = ("Peso", "Pressão Arterial Sistólica", "Pressão Arterial Diastólica", "Pressão Arterial Média",
+                          "Pressão Arterial Máxima", "Pressão Arterial Mínima", "Temperatura",
+                          "Frequência Cardíaca", "Frequência Respiratória")
+_UNIDADE_PADRAO = {"Peso": "kg", "Temperatura": "°C", "Frequência Cardíaca": "bpm", "Frequência Respiratória": "mpm",
+                   **{n: "mmHg" for n in _PARAMS_ACOMPANHAMENTO if n.startswith("Pressão")}}
+_GRUPO_HEMOGRAMA = {"Hemácias", "Hemoglobina", "Hematócrito", "VCM", "HCM", "CHCM", "Leucócitos", "Plaquetas",
+                    "Neutrófilos", "Segmentados", "Bastonetes", "Linfócitos", "Monócitos", "Eosinófilos", "Basófilos",
+                    "Neutrófilos Segmentados", "Neutrófilos Bastonetes"}
+_GRUPO_BIOQUIMICA = {"Ureia", "Creatinina", "ALT (TGP)", "Fosfatase Alcalina", "Glicose", "Proteínas Totais",
+                     "Proteínas Totais Plasmáticas", "Albumina", "Globulina", "Relação Albumina/Globulina", "Fósforo",
+                     "Cálcio", "Cálcio Iônico", "Colesterol", "Sódio", "Potássio", "SDMA", "Bilirrubina Total"}
+_ORDEM_GRUPOS = ["Acompanhamento", "Hemograma", "Bioquímica", "Urina", "Outros"]
+_CONTAGENS_ABSOLUTAS = {"Neutrófilos", "Segmentados", "Bastonetes", "Linfócitos", "Monócitos", "Eosinófilos", "Basófilos"}
+_RE_PARAM_IGNORADO = re.compile(r"^(idade( |$)|numero (de )?afericoes)")
+
+def grupo_parametro(nome):
+    base = re.sub(r"\s*\(.*?\)\s*", "", str(nome)).strip()
+    if nome in _PARAMS_ACOMPANHAMENTO:
+        return "Acompanhamento"
+    if re.search(r"urin|por campo|na urina", _chave_param(nome)):
+        return "Urina"
+    if base in _GRUPO_HEMOGRAMA:
+        return "Hemograma"
+    if base in _GRUPO_BIOQUIMICA:
+        return "Bioquímica"
+    return "Outros"
+
+def motivo_parametro_ignorado(nome_pad, tipo=""):
+    """Texto do motivo se o parâmetro NÃO é uma medida clínica (dose, idade...) e não deve ir aos gráficos."""
+    if _RE_PARAM_IGNORADO.search(_chave_param(nome_pad)):
+        return "não é medida clínica (idade / nº de aferições)"
+    if re.search(r"receita|atestado|fatura", str(tipo), re.I) and nome_pad not in _PARAMS_ACOMPANHAMENTO:
+        return "valor de receita (dose, quantidade etc.): só peso e sinais vitais entram"
+    return ""
+
+def _ajustar_escala(nome, valor, unid):
+    """Uniformiza contagens de glóbulos para /µL e devolve (valor, unidade, fator).
+    Corrige laudos em x10³/µL e o ponto de milhar lido como decimal (ex.: 2.496 -> 2496)."""
+    base = re.sub(r"\s*\(.*?\)", "", nome).strip()
+    eh_contagem = base in ("Leucócitos", "Plaquetas") or base in _CONTAGENS_ABSOLUTAS
+    if not eh_contagem or "%" in nome or "%" in (unid or ""):
+        return valor, unid, 1
+    if re.search(r"10\s*(\^\s*3|³|e3)|mil/", (unid or "").lower()):
+        return valor * 1000, "/µL", 1000
+    if base in ("Leucócitos", "Plaquetas") and 0 < valor < 1000:
+        return valor * 1000, "/µL", 1000
+    if base in _CONTAGENS_ABSOLUTAS and 0 < valor < 100:
+        milesimos = round(valor * 1000)
+        if abs(valor * 1000 - milesimos) < 1e-6 and milesimos % 10 != 0:      # exatamente 3 casas: 2.496, 7.384
+            return float(milesimos), unid or "/µL", 1000
+    return valor, unid, 1
 
 def detectar_especie(texto):
     return "gato" if re.search(r"\b(gat|felin|cat)", _chave(texto or "")) else "cao"
@@ -677,7 +773,10 @@ def normalizar_parametros(params):
         valor, unid, rmin, rmax = extrair_valor_param(bruto)
         if valor is None:
             continue
-        saida[normalizar_nome_parametro(nome)] = {"valor": valor, "unidade": unid, "ref_min": rmin, "ref_max": rmax}
+        nome_pad = normalizar_nome_parametro(nome)
+        if motivo_parametro_ignorado(nome_pad):          # idade, nº de aferições... não são medidas clínicas
+            continue
+        saida[nome_pad] = {"valor": valor, "unidade": unid, "ref_min": rmin, "ref_max": rmax}
     return saida
 
 def resumir_parametros(params):
@@ -720,16 +819,23 @@ def tabela_conferencia(params, especie="cao"):
         })
     return pd.DataFrame(linhas)
 
-_COLUNAS_EXAMES = ["data", "parametro", "valor", "unidade", "ref_min", "ref_max", "origem_ref"]
+_COLUNAS_EXAMES = ["data", "parametro", "valor", "unidade", "ref_min", "ref_max", "origem_ref", "grupo"]
 
 def montar_df_exames(df_hist, especie="cao"):
     """Tabela longa (uma linha por data x parâmetro) com referência já resolvida."""
     vazio = pd.DataFrame(columns=_COLUNAS_EXAMES)
     if df_hist is None or df_hist.empty:
         return vazio
+    if "created_at" in df_hist.columns:               # várias medições no mesmo dia: vale a última SALVA
+        try:
+            criado = pd.to_datetime(df_hist["created_at"], format="ISO8601", utc=True, errors="coerce")
+            df_hist = df_hist.loc[criado.sort_values(kind="stable", na_position="first").index]
+        except Exception:
+            pass
     linhas = []
     for _, r in df_hist.iterrows():
-        if re.search(r"nutri|lembrete|medicament", str(r.get("tipo_documento", "")), re.I):
+        tipo = str(r.get("tipo_documento", ""))
+        if re.search(r"nutri|lembrete|medicament", tipo, re.I):
             continue
         data = parse_data(r.get("data"))
         params = _como_dict(r.get("parametros"))
@@ -739,8 +845,15 @@ def montar_df_exames(df_hist, especie="cao"):
             valor, unid, rmin, rmax = extrair_valor_param(bruto)
             if valor is None:
                 continue
-            linhas.append({"data": pd.Timestamp(data), "parametro": normalizar_nome_parametro(nome),
-                           "valor": valor, "unidade": unid, "ref_min": rmin, "ref_max": rmax})
+            nome_pad = normalizar_nome_parametro(nome)
+            if motivo_parametro_ignorado(nome_pad, tipo):
+                continue
+            valor, unid, fator = _ajustar_escala(nome_pad, valor, unid)
+            if fator != 1:                              # a faixa do laudo acompanha a mudança de escala
+                rmin = rmin * fator if rmin is not None and abs(rmin) < 1000 else rmin
+                rmax = rmax * fator if rmax is not None and abs(rmax) < 1000 else rmax
+            linhas.append({"data": pd.Timestamp(data), "parametro": nome_pad, "valor": valor,
+                           "unidade": unid or _UNIDADE_PADRAO.get(nome_pad, ""), "ref_min": rmin, "ref_max": rmax})
     if not linhas:
         return vazio
 
@@ -762,9 +875,6 @@ def montar_df_exames(df_hist, especie="cao"):
             padrao = REFERENCIAS_PADRAO.get(p)
             if padrao:
                 a, b = padrao[especie]
-                if padrao.get("milhar") and g["valor"].median() < 1000:
-                    a, b = a / 1000, b / 1000
-                    unid = unid or "x10³/µL"
                 rmin, rmax, origem = a, b, "padrão"
                 unid = unid or padrao["unidade"]
         refs[p] = (unid, rmin, rmax, origem)
@@ -773,6 +883,7 @@ def montar_df_exames(df_hist, especie="cao"):
     df["ref_min"] = df["parametro"].map(lambda p: refs[p][1])
     df["ref_max"] = df["parametro"].map(lambda p: refs[p][2])
     df["origem_ref"] = df["parametro"].map(lambda p: refs[p][3])
+    df["grupo"] = df["parametro"].map(grupo_parametro)
     return df[_COLUNAS_EXAMES]
 
 def resumo_ultimos_exames(df_ex):
@@ -785,7 +896,7 @@ def resumo_ultimos_exames(df_ex):
         unid = f" {ult['unidade']}" if ult["unidade"] else ""
         ref_txt = f"{ult['ref_min']:g} – {ult['ref_max']:g}" if ref_valida(ult["ref_min"], ult["ref_max"]) else "—"
         linhas.append({
-            "Parâmetro": p, "Último valor": f"{ult['valor']:g}{unid}", "Referência": ref_txt,
+            "Parâmetro": p, "Grupo": ult["grupo"], "Último valor": f"{ult['valor']:g}{unid}", "Referência": ref_txt,
             "Situação": ROTULO_STATUS[status],
             "Variação": f"{ult['valor'] - ant:+g}" if ant is not None else "—",
             "Data": ult["data"].strftime(FORMATO_DATA_BR), "Medições": len(g),
@@ -875,6 +986,25 @@ def construir_fig_mini(df_ex, colunas=3):
                       plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)")
     return fig
 
+def construir_fig_serie(df_ex, nomes, unidade, altura=280):
+    """Séries em VALORES REAIS (kg, mmHg...), sem precisar de faixa de referência."""
+    fig = go.Figure()
+    datas = []
+    for n in nomes:
+        g = df_ex[df_ex["parametro"] == n].sort_values("data")
+        if g.empty:
+            continue
+        datas += list(g["data"])
+        fig.add_trace(go.Scatter(
+            x=g["data"], y=g["valor"], mode="lines+markers", name=n,
+            line=dict(width=3), marker=dict(size=9),
+            hovertemplate=f"<b>{n}</b><br>%{{x|%d/%m/%Y}}<br>%{{y:g}} {unidade}<extra></extra>"))
+    fig.update_layout(height=altura, margin=dict(l=10, r=10, t=10, b=10), xaxis=config_eixo_data(datas),
+                      yaxis=dict(title=unidade, showgrid=True, gridcolor="rgba(200,200,200,0.2)"),
+                      showlegend=len(nomes) > 1, legend=dict(orientation="h", y=-0.25),
+                      plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)")
+    return fig
+
 # ==========================================
 # PROMPTS (um único pedido à IA por documento / rótulo)
 # ==========================================
@@ -889,7 +1019,9 @@ Regras:
 - Leia LINHA POR LINHA. Em cada linha, "valor" é SEMPRE o RESULTADO do paciente. Os valores de referência ficam em outra coluna ("Valores de referência", "VR", "Intervalo") e vão SOMENTE em ref_min/ref_max. Nunca use um valor de referência como resultado e nunca misture dados de linhas diferentes.
 - Se uma linha tiver resultado relativo (%) e absoluto (/µL), crie DOIS itens separados, por exemplo "Neutrófilos Segmentados (%)" e "Neutrófilos Segmentados (absoluto)".
 - Se um valor estiver ilegível ou ausente, OMITA o parâmetro. Nunca invente nem estime.
-- Cada parâmetro: {"valor": número, "unidade": "texto", "ref_min": número ou null, "ref_max": número ou null}. Use ponto como separador decimal e copie o valor exatamente como está no laudo, sem converter unidades. ref_min e ref_max são os valores de referência impressos no próprio laudo; se vier só "até X", use ref_min 0; se o laudo não trouxer referência, use null nos dois.
+- Cada parâmetro: {"valor": número, "unidade": "texto", "ref_min": número ou null, "ref_max": número ou null}. Use ponto como separador decimal e copie o valor exatamente como está no laudo, sem converter unidades. O ponto de MILHAR não é decimal: \"2.496\" /mm³ deve ser escrito 2496 e \"7.384\" deve ser escrito 7384. ref_min e ref_max são os valores de referência impressos no próprio laudo; se vier só "até X", use ref_min 0; se o laudo não trouxer referência, use null nos dois.
+- NUNCA inclua em \"parametros\" doses de medicamentos, quantidades de produtos, idade do animal, número de aferições ou datas: apenas medidas clínicas do paciente.
+- Pressão arterial: use os nomes \"Pressão Arterial Sistólica\", \"Pressão Arterial Diastólica\" e \"Pressão Arterial Média\" (unidade mmHg); se o laudo trouxer a máxima e a mínima das aferições, use \"Pressão Arterial Máxima\" e \"Pressão Arterial Mínima\".
 - PESO: se o cabeçalho trouxer o peso do animal (ex.: "Peso: 32,300 kg em 07/12/2026"), inclua SEMPRE em "parametros", em qualquer tipo de documento: "Peso": {"valor": 32.3, "unidade": "kg", "ref_min": null, "ref_max": null}. Para o Peso (e só para ele) converta gramas em kg.
 - Se o documento não tiver exames numéricos (receita, consulta etc.), "parametros" contém apenas o Peso (quando existir) ou {}.
 - "tipo_documento": Receita, Exame, Atestado, Fatura ou Consulta.
@@ -1014,7 +1146,8 @@ def analisar_historico_debug(df_banco, df_cache=None, especie="cao", limite_linh
     n_banco = 0 if df_banco is None else len(df_banco)
     n_cache = 0 if df_cache is None else len(df_cache)
     rel = {"totais": {"banco": n_banco, "cache": n_cache, "pacientes": 0, "com_peso": 0, "com_problema": 0},
-           "alertas": [], "pacientes": [], "registros": [], "graficos": [], "pesos": [], "colunas": []}
+           "alertas": [], "pacientes": [], "registros": [], "graficos": [], "pesos": [], "colunas": [],
+           "nomes_padronizados": [], "ignorados": []}
     if not n_banco:
         rel["alertas"].append("O banco não devolveu nenhum registro.")
         return rel
@@ -1037,12 +1170,26 @@ def analisar_historico_debug(df_banco, df_cache=None, especie="cao", limite_linh
 
     df["_pac"] = df["paciente"].map(_txt) if "paciente" in df.columns else ""
     ocorrencias, grafias, registros, pesos = {}, {}, [], []
+    nomes_map, ignorados_map = {}, {}
     for _, r in df.iterrows():
         paciente, tipo = r["_pac"], _txt(r.get("tipo_documento"))
         bruto = r.get("parametros")
         dict_bruto = _como_dict(bruto)
-        validos = normalizar_parametros(bruto)
-        descartados = [str(k) for k, v in dict_bruto.items() if extrair_valor_param(v)[0] is None]
+        validos, descartados, ignorados_reg = {}, [], []
+        for k, v in dict_bruto.items():
+            val = extrair_valor_param(v)[0]
+            if val is None:
+                descartados.append(str(k))
+                continue
+            nome_pad = normalizar_nome_parametro(k)
+            motivo_ig = motivo_parametro_ignorado(nome_pad, tipo)
+            if motivo_ig:
+                ignorados_reg.append(nome_pad)
+                ignorados_map[(nome_pad, motivo_ig)] = ignorados_map.get((nome_pad, motivo_ig), 0) + 1
+                continue
+            validos[nome_pad] = val
+            if str(k) != nome_pad:
+                nomes_map[(str(k), nome_pad)] = nomes_map.get((str(k), nome_pad), 0) + 1
         data = parse_data(r.get("data"))
         ilegivel = isinstance(bruto, str) and bruto.strip() not in ("", "{}", "[]") and not dict_bruto
         ignorado = bool(re.search(r"nutri|lembrete|medicament", tipo, re.I))
@@ -1052,6 +1199,8 @@ def analisar_historico_debug(df_banco, df_cache=None, especie="cao", limite_linh
             motivo = "data ilegível"
         elif ilegivel:
             motivo = "parâmetros em JSON inválido"
+        elif not validos and ignorados_reg:
+            motivo = "só tinha valores de receita/idade (ignorados)"
         elif not validos:
             motivo = "sem parâmetros numéricos"
         else:
@@ -1065,20 +1214,23 @@ def analisar_historico_debug(df_banco, df_cache=None, especie="cao", limite_linh
             "tipo": tipo, "medico": _txt(r.get("medico")),
             "n_validos": len(validos), "parametros": ", ".join(validos.keys()),
             "n_descartados": len(descartados), "descartados": ", ".join(descartados),
+            "ignorados": ", ".join(ignorados_reg),
             "tem_peso": "Peso" in validos, "entra_nos_graficos": entra, "motivo": motivo, "problema": problema,
         })
         if "Peso" in validos:
             pesos.append({"paciente": paciente, "data": formatar_data_br(r.get("data")),
-                          "data_iso": data.isoformat() if data else "", "peso_kg": float(validos["Peso"]["valor"])})
+                          "data_iso": data.isoformat() if data else "", "peso_kg": float(validos["Peso"])})
         if entra:
             for nome in validos:
-                chave = (_chave(paciente), data.isoformat(), nome)
-                ocorrencias[chave] = ocorrencias.get(chave, 0) + 1
+                ocorrencias.setdefault((paciente, data.isoformat(), nome), []).append(_txt(r.get("id")))
         grafias.setdefault(_chave(paciente), set()).add(paciente)
 
     registros.sort(key=lambda x: x["data_iso"], reverse=True)
     pesos.sort(key=lambda x: x["data_iso"], reverse=True)
     rel["registros"], rel["pesos"] = registros, pesos
+    rel["nomes_padronizados"] = [{"bruto": b, "padrao": pd_, "vezes": n}
+                                 for (b, pd_), n in sorted(nomes_map.items(), key=lambda kv: kv[0][1])]
+    rel["ignorados"] = [{"parametro": n, "motivo": m, "vezes": v} for (n, m), v in sorted(ignorados_map.items())]
 
     n_data = sum(1 for x in registros if x["motivo"] == "data ilegível")
     n_desc = sum(1 for x in registros if x["n_descartados"])
@@ -1094,18 +1246,24 @@ def analisar_historico_debug(df_banco, df_cache=None, especie="cao", limite_linh
         if len(nomes) > 1:
             rel["alertas"].append("O mesmo paciente aparece com grafias diferentes: "
                                   f"{', '.join(sorted(repr(n) for n in nomes))}. Para o app são pacientes distintos.")
-    dups = [(k, n) for k, n in ocorrencias.items() if n > 1]
-    for (pac, dt, nome), n in dups[:5]:
-        rel["alertas"].append(f"“{nome}” de {pac} em {dt} aparece em {n} registros; o gráfico mantém só o último.")
-    if len(dups) > 5:
-        rel["alertas"].append(f"... e mais {len(dups) - 5} parâmetro(s) repetido(s) na mesma data.")
+    grupos_dup = {}
+    for (pac, dt, nome), ids in ocorrencias.items():
+        if len(ids) > 1:
+            grupos_dup.setdefault((pac, dt, tuple(ids)), []).append(nome)
+    for (pac, dt, ids), nomes in list(grupos_dup.items())[:6]:
+        rel["alertas"].append(f"{pac}, {formatar_data_br(dt)}: {', '.join(sorted(nomes))} aparecem nos registros "
+                              f"{', '.join(ids)} (mesma data). O gráfico usa só o último salvo; se for o mesmo documento "
+                              "salvo mais de uma vez, apague os repetidos em Histórico.")
+    if len(grupos_dup) > 6:
+        rel["alertas"].append(f"... e mais {len(grupos_dup) - 6} grupo(s) de medições repetidas na mesma data.")
 
     for pac in sorted({x["paciente"] for x in registros if x["paciente"]}):
         regs_p = [x for x in registros if x["paciente"] == pac]
         df_ex = montar_df_exames(df[df["_pac"] == pac], especie)
         for p, g in df_ex.groupby("parametro"):
             g = g.sort_values("data")
-            rel["graficos"].append({"paciente": pac, "parametro": p, "pontos": int(len(g)),
+            rel["graficos"].append({"paciente": pac, "grupo": str(g["grupo"].iloc[-1]), "parametro": p,
+                                    "pontos": int(len(g)),
                                     "primeira": g["data"].iloc[0].strftime(FORMATO_DATA_BR),
                                     "ultima": g["data"].iloc[-1].strftime(FORMATO_DATA_BR),
                                     "ultimo_valor": float(g["valor"].iloc[-1]),
@@ -1196,8 +1354,9 @@ def mostrar_painel_debug(especie="cao"):
             dfr = pd.DataFrame(regs)
             for c in ("tem_peso", "entra_nos_graficos", "problema"):
                 dfr[c] = dfr[c].map(lambda v: "✅" if v else "—")
-            st.dataframe(dfr[["data", "paciente", "tipo", "medico", "n_validos", "parametros", "descartados",
+            st.dataframe(dfr[["data", "paciente", "tipo", "medico", "n_validos", "parametros", "descartados", "ignorados",
                               "tem_peso", "entra_nos_graficos", "motivo", "problema", "id"]].rename(columns={
+                "ignorados": "Ignorados",
                 "data": "Data", "paciente": "Paciente", "tipo": "Tipo", "medico": "Médico",
                 "n_validos": "Nº parâm.", "parametros": "Parâmetros", "descartados": "Descartados",
                 "tem_peso": "Tem peso?", "entra_nos_graficos": "Entra nos gráficos?", "motivo": "Motivo",
@@ -1209,11 +1368,25 @@ def mostrar_painel_debug(especie="cao"):
             graf = sel(rel["graficos"])
             if graf:
                 st.dataframe(pd.DataFrame(graf).rename(columns={
-                    "paciente": "Paciente", "parametro": "Parâmetro", "pontos": "Pontos", "primeira": "Primeira data",
+                    "paciente": "Paciente", "grupo": "Grupo", "parametro": "Parâmetro", "pontos": "Pontos", "primeira": "Primeira data",
                     "ultima": "Última data", "ultimo_valor": "Último valor", "unidade": "Unidade"}),
                     hide_index=True, use_container_width=True)
             else:
                 st.caption("Nenhum parâmetro numérico chega ao Dashboard para este filtro.")
+        with st.expander("🏷️ Nomes padronizados (como estavam salvos → como aparecem)"):
+            if rel.get("nomes_padronizados"):
+                st.dataframe(pd.DataFrame(rel["nomes_padronizados"]).rename(columns={
+                    "bruto": "Nome salvo", "padrao": "Nome no app", "vezes": "Ocorrências"}),
+                    hide_index=True, use_container_width=True)
+            else:
+                st.caption("Todos os nomes salvos já estão no padrão.")
+        with st.expander("🚫 Parâmetros ignorados nos gráficos (doses, idade etc.)"):
+            if rel.get("ignorados"):
+                st.dataframe(pd.DataFrame(rel["ignorados"]).rename(columns={
+                    "parametro": "Parâmetro", "motivo": "Motivo", "vezes": "Ocorrências"}),
+                    hide_index=True, use_container_width=True)
+            else:
+                st.caption("Nenhum parâmetro foi ignorado.")
         with st.expander("⚖️ Pesos salvos"):
             ps = sel(rel["pesos"])
             if ps:
@@ -1569,6 +1742,12 @@ with tab2:
                             st.subheader(f"🗓️ {data_formatada} - {row['tipo_documento']}")
                             st.markdown(f"**🏥 Clínica/Médico:** {row['medico']}")
                             st.markdown(f"**📝 Detalhes:** {row['resumo']}")
+                            _vals = tabela_conferencia(row.get("parametros"), detectar_especie(raca_input))
+                            if not _vals.empty:
+                                _eh_exame = not re.search(r"nutri|medicament|lembrete|receita|consulta", str(row["tipo_documento"]), re.I)
+                                _cols = list(_vals.columns.drop("Alerta")) if _eh_exame else ["Parâmetro", "Resultado", "Unidade"]
+                                with st.expander(f"📊 Valores registados ({len(_vals)})"):
+                                    st.dataframe(_vals[_cols], hide_index=True, use_container_width=True)
 
                         with col_botoes:
                             st.write("")
@@ -1680,6 +1859,15 @@ with tab4:
                 f"📄 Usa a faixa de referência impressa no laudo; quando não há, usa valores padrão para {nome_especie} "
                 f"(definido pelo campo *Espécie / Raça* do perfil). Esta aba não chama a IA, exceto nos botões opcionais."
             )
+            df_ex_completo = df_ex
+            grupos_presentes = [g for g in _ORDEM_GRUPOS if (df_ex_completo["grupo"] == g).any()]
+            grupo_sel = st.radio("📂 Grupo de parâmetros", ["Todos"] + grupos_presentes, horizontal=True,
+                                 key=f"dash_grupo_{paciente_dash_sel}")
+            if grupo_sel != "Todos":
+                df_ex = df_ex_completo[df_ex_completo["grupo"] == grupo_sel]
+            n_unicos = int((df_ex.groupby("parametro").size() == 1).sum())
+            st.caption(f"{df_ex['parametro'].nunique()} parâmetros neste grupo · {n_unicos} com uma única medição "
+                       "(aparecem como um ponto, sem linha, até haver um 2º exame).")
             aba_geral, aba_mini, aba_detalhe, aba_tabela = st.tabs(
                 ["🌐 Visão geral", "🧩 Gráfico de cada exame", "🔬 Detalhe de um exame", "📅 Tabela completa"]
             )
@@ -1696,17 +1884,18 @@ with tab4:
                 st.markdown("#### 🩺 Situação atual")
                 st.dataframe(resumo_df.drop(columns=["status"]), hide_index=True, use_container_width=True)
 
-                df_peso = df_ex[df_ex["parametro"] == "Peso"].sort_values("data")
-                if not df_peso.empty:
-                    st.markdown("#### ⚖️ Peso")
-                    fig_peso = go.Figure(go.Scatter(
-                        x=df_peso["data"], y=df_peso["valor"], mode="lines+markers",
-                        line=dict(color="#2E86C1", width=3), marker=dict(size=9),
-                        hovertemplate="%{x|%d/%m/%Y}<br>%{y} kg<extra></extra>"))
-                    fig_peso.update_layout(height=260, margin=dict(l=10, r=10, t=10, b=10),
-                        xaxis=config_eixo_data(df_peso["data"]), yaxis_title="kg",
-                        plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)")
-                    st.plotly_chart(fig_peso, use_container_width=True)
+                if grupo_sel in ("Todos", "Acompanhamento"):
+                    nomes_pressao = [n for n in _PARAMS_ACOMPANHAMENTO
+                                     if n.startswith("Pressão") and (df_ex_completo["parametro"] == n).any()]
+                    blocos = [("⚖️ Peso", ["Peso"], "kg"), ("🩺 Pressão arterial", nomes_pressao, "mmHg"),
+                              ("🌡️ Temperatura", ["Temperatura"], "°C"), ("❤️ Frequência cardíaca", ["Frequência Cardíaca"], "bpm"),
+                              ("🫁 Frequência respiratória", ["Frequência Respiratória"], "mpm")]
+                    blocos = [b for b in blocos if any((df_ex_completo["parametro"] == n).any() for n in b[1])]
+                    if blocos:
+                        st.markdown("#### 💓 Acompanhamento (valores reais)")
+                        for titulo_b, nomes_b, unid_b in blocos:
+                            st.markdown(f"**{titulo_b} ({unid_b})**")
+                            st.plotly_chart(construir_fig_serie(df_ex_completo, nomes_b, unid_b), use_container_width=True)
 
                 st.markdown("#### 📈 Evolução de todos os exames")
                 modo_txt = st.radio(
@@ -1726,13 +1915,17 @@ with tab4:
                     else:
                         st.plotly_chart(fig_geral, use_container_width=True)
                     if ignorados:
-                        st.caption("Sem faixa de referência (não aparecem nesta escala): " + ", ".join(ignorados))
+                        st.caption("⚠️ Sem faixa de referência, por isso não cabem nesta escala: " + ", ".join(ignorados) +
+                                   ". Troque a escala para **Variação %** para vê-los aqui, ou veja cada um na aba "
+                                   "**🧩 Gráfico de cada exame**.")
                 else:
                     st.info("Selecione ao menos um parâmetro.")
 
             # ---------- MINI-GRÁFICOS ----------
             with aba_mini:
                 st.caption("Um gráfico por parâmetro. A faixa verde é a referência saudável.")
+                if grupo_sel == "Todos" and df_ex["parametro"].nunique() > 12:
+                    st.info("Há muitos parâmetros. Escolha um **grupo** acima (Hemograma, Urina...) para ver menos gráficos por vez.")
                 st.plotly_chart(construir_fig_mini(df_ex), use_container_width=True)
 
             # ---------- DETALHE ----------
