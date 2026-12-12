@@ -17,6 +17,7 @@ import re
 import math
 import copy
 import hashlib
+import hmac
 import unicodedata
 from plotly.subplots import make_subplots
 
@@ -987,6 +988,253 @@ if "resumo_consultas" not in st.session_state:
     st.session_state.resumo_consultas = None
 
 # ==========================================
+# ÁREA DO ADMINISTRADOR (RELATÓRIO DE DEBUG)
+# ==========================================
+# Para ativar, crie nos Secrets:  ADMIN_PASSWORD = "uma-senha-forte"
+# Sem essa chave a área de administrador nem aparece no app.
+def _admin_configurado():
+    return bool(str(st.secrets.get("ADMIN_PASSWORD", "")).strip())
+
+def _senha_admin_correta(tentativa):
+    esperado = str(st.secrets.get("ADMIN_PASSWORD", ""))
+    return bool(esperado) and hmac.compare_digest(str(tentativa).encode("utf-8"), esperado.encode("utf-8"))
+
+def _txt(v):
+    if v is None:
+        return ""
+    try:
+        if pd.isna(v):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    return str(v).strip()
+
+def analisar_historico_debug(df_banco, df_cache=None, especie="cao", limite_linhas=1000):
+    """Compara o que está no banco com o que o app/dashboard realmente enxerga e aponta problemas."""
+    n_banco = 0 if df_banco is None else len(df_banco)
+    n_cache = 0 if df_cache is None else len(df_cache)
+    rel = {"totais": {"banco": n_banco, "cache": n_cache, "pacientes": 0, "com_peso": 0, "com_problema": 0},
+           "alertas": [], "pacientes": [], "registros": [], "graficos": [], "pesos": [], "colunas": []}
+    if not n_banco:
+        rel["alertas"].append("O banco não devolveu nenhum registro.")
+        return rel
+
+    df = df_banco.copy()
+    rel["colunas"] = [str(c) for c in df.columns]
+    faltando = {"id", "paciente", "data", "medico", "tipo_documento", "resumo", "parametros"} - set(df.columns)
+    if faltando:
+        rel["alertas"].append(f"Colunas ausentes na tabela historico: {', '.join(sorted(faltando))}.")
+    if n_banco >= limite_linhas:
+        rel["alertas"].append(f"O banco devolveu {n_banco} linhas, o limite padrão de uma consulta do Supabase: "
+                              "registros mais recentes podem estar sendo cortados.")
+    if df_cache is not None and "id" in df.columns and "id" in df_cache.columns:
+        ids_b, ids_c = {_txt(i) for i in df["id"]}, {_txt(i) for i in df_cache["id"]}
+        if ids_b - ids_c:
+            rel["alertas"].append(f"{len(ids_b - ids_c)} registro(s) estão no banco mas não no cache do app "
+                                  "(o dashboard só os verá após “🔄 Atualizar dados”).")
+        if ids_c - ids_b:
+            rel["alertas"].append(f"{len(ids_c - ids_b)} registro(s) estão no cache do app mas não existem mais no banco.")
+
+    df["_pac"] = df["paciente"].map(_txt) if "paciente" in df.columns else ""
+    ocorrencias, grafias, registros, pesos = {}, {}, [], []
+    for _, r in df.iterrows():
+        paciente, tipo = r["_pac"], _txt(r.get("tipo_documento"))
+        bruto = r.get("parametros")
+        dict_bruto = _como_dict(bruto)
+        validos = normalizar_parametros(bruto)
+        descartados = [str(k) for k, v in dict_bruto.items() if extrair_valor_param(v)[0] is None]
+        data = parse_data(r.get("data"))
+        ilegivel = isinstance(bruto, str) and bruto.strip() not in ("", "{}", "[]") and not dict_bruto
+        ignorado = bool(re.search(r"nutri|lembrete|medicament", tipo, re.I))
+        if ignorado:
+            motivo = f"tipo “{tipo}” não entra nos gráficos de exames"
+        elif data is None:
+            motivo = "data ilegível"
+        elif ilegivel:
+            motivo = "parâmetros em JSON inválido"
+        elif not validos:
+            motivo = "sem parâmetros numéricos"
+        else:
+            motivo = ""
+        entra = not motivo
+        problema = (data is None) or ilegivel or bool(descartados) or (
+            not ignorado and "exame" in tipo.lower() and not validos)
+        registros.append({
+            "id": _txt(r.get("id")), "paciente": paciente,
+            "data": formatar_data_br(r.get("data")), "data_iso": data.isoformat() if data else "",
+            "tipo": tipo, "medico": _txt(r.get("medico")),
+            "n_validos": len(validos), "parametros": ", ".join(validos.keys()),
+            "n_descartados": len(descartados), "descartados": ", ".join(descartados),
+            "tem_peso": "Peso" in validos, "entra_nos_graficos": entra, "motivo": motivo, "problema": problema,
+        })
+        if "Peso" in validos:
+            pesos.append({"paciente": paciente, "data": formatar_data_br(r.get("data")),
+                          "data_iso": data.isoformat() if data else "", "peso_kg": float(validos["Peso"]["valor"])})
+        if entra:
+            for nome in validos:
+                chave = (_chave(paciente), data.isoformat(), nome)
+                ocorrencias[chave] = ocorrencias.get(chave, 0) + 1
+        grafias.setdefault(_chave(paciente), set()).add(paciente)
+
+    registros.sort(key=lambda x: x["data_iso"], reverse=True)
+    pesos.sort(key=lambda x: x["data_iso"], reverse=True)
+    rel["registros"], rel["pesos"] = registros, pesos
+
+    n_data = sum(1 for x in registros if x["motivo"] == "data ilegível")
+    n_desc = sum(1 for x in registros if x["n_descartados"])
+    n_sem = sum(1 for x in registros if x["problema"] and x["motivo"] == "sem parâmetros numéricos")
+    n_json = sum(1 for x in registros if x["motivo"] == "parâmetros em JSON inválido")
+    n_sem_pac = sum(1 for x in registros if not x["paciente"])
+    if n_data: rel["alertas"].append(f"{n_data} registro(s) com data ilegível (não aparecem em gráficos nem relatórios).")
+    if n_json: rel["alertas"].append(f"{n_json} registro(s) com parâmetros em JSON inválido.")
+    if n_desc: rel["alertas"].append(f"{n_desc} registro(s) têm parâmetros sem valor numérico, que foram descartados.")
+    if n_sem: rel["alertas"].append(f"{n_sem} registro(s) do tipo Exame estão sem nenhum parâmetro numérico.")
+    if n_sem_pac: rel["alertas"].append(f"{n_sem_pac} registro(s) sem nome de paciente.")
+    for nomes in grafias.values():
+        if len(nomes) > 1:
+            rel["alertas"].append("O mesmo paciente aparece com grafias diferentes: "
+                                  f"{', '.join(sorted(repr(n) for n in nomes))}. Para o app são pacientes distintos.")
+    dups = [(k, n) for k, n in ocorrencias.items() if n > 1]
+    for (pac, dt, nome), n in dups[:5]:
+        rel["alertas"].append(f"“{nome}” de {pac} em {dt} aparece em {n} registros; o gráfico mantém só o último.")
+    if len(dups) > 5:
+        rel["alertas"].append(f"... e mais {len(dups) - 5} parâmetro(s) repetido(s) na mesma data.")
+
+    for pac in sorted({x["paciente"] for x in registros if x["paciente"]}):
+        regs_p = [x for x in registros if x["paciente"] == pac]
+        df_ex = montar_df_exames(df[df["_pac"] == pac], especie)
+        for p, g in df_ex.groupby("parametro"):
+            g = g.sort_values("data")
+            rel["graficos"].append({"paciente": pac, "parametro": p, "pontos": int(len(g)),
+                                    "primeira": g["data"].iloc[0].strftime(FORMATO_DATA_BR),
+                                    "ultima": g["data"].iloc[-1].strftime(FORMATO_DATA_BR),
+                                    "ultimo_valor": float(g["valor"].iloc[-1]),
+                                    "unidade": str(g["unidade"].iloc[-1] or "")})
+        pesos_p = [x for x in pesos if x["paciente"] == pac]
+        rel["pacientes"].append({
+            "paciente": pac, "registros": len(regs_p), "ultimo_registro": regs_p[0]["data"],
+            "parametros_nos_graficos": int(df_ex["parametro"].nunique()) if not df_ex.empty else 0,
+            "registros_com_peso": len(pesos_p)})
+        validos_p = [x for x in regs_p if x["data_iso"] and not re.search(r"nutri|lembrete|medicament", x["tipo"], re.I)]
+        if pesos_p and validos_p and not validos_p[0]["tem_peso"]:
+            rel["alertas"].append(
+                f"O registro mais recente de {pac} ({validos_p[0]['data']}, {validos_p[0]['tipo']}) não traz peso; "
+                f"o último peso salvo é de {pesos_p[0]['data']} ({pesos_p[0]['peso_kg']:g} kg).")
+
+    rel["totais"].update({"pacientes": len(rel["pacientes"]), "com_peso": len(pesos),
+                          "com_problema": sum(1 for x in registros if x["problema"])})
+    return rel
+
+def gerar_relatorio_debug(especie="cao"):
+    """Lê o Supabase direto (sem cache), compara com o cache do app e junta dados de configuração."""
+    try:
+        resp = supabase.table("historico").select("*").execute()
+        df_banco = pd.DataFrame(resp.data) if resp.data else pd.DataFrame()
+    except Exception as e:
+        return {"erro": f"Falha ao ler o banco: {e}"}
+    try:
+        df_cache = _buscar_historico()
+    except Exception:
+        df_cache = None
+    rel = analisar_historico_debug(df_banco, df_cache, especie)
+    rel["gerado_em"] = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=-3))).strftime("%d/%m/%Y %H:%M:%S")
+    rel["config"] = {                                   # só "sim/não": nenhuma chave secreta é exibida
+        "Chave Gemini configurada": "GEMINI_API_KEY" in st.secrets,
+        "Chave Groq configurada": "GROQ_API_KEY" in st.secrets,
+        "Modelo Gemini": _modelo_gemini(),
+        "Modelo Groq": str(st.secrets.get("GROQ_MODEL", "openai/gpt-oss-120b")),
+        "Espécie usada nas referências": especie,
+    }
+    rel["ultima_leitura_ia"] = st.session_state.get("dados_ia")
+    return rel
+
+def mostrar_painel_debug(especie="cao"):
+    with st.container(border=True):
+        st.markdown("### 🐞 Relatório de debug (administrador)")
+        c1, c2 = st.columns(2)
+        atualizar = c1.button("🔄 Atualizar relatório", use_container_width=True, key="dbg_atualizar")
+        if c2.button("✖️ Fechar", use_container_width=True, key="dbg_fechar"):
+            st.session_state.debug_aberto = False
+            st.rerun()
+        if atualizar or "debug_rel" not in st.session_state:
+            with st.spinner("Lendo o banco de dados..."):
+                st.session_state.debug_rel = gerar_relatorio_debug(especie)
+        rel = st.session_state.debug_rel
+        if rel.get("erro"):
+            st.error(rel["erro"])
+            return
+
+        st.caption(f"Gerado em {rel['gerado_em']} (Brasília) · lido direto do Supabase, sem cache.")
+        t = rel["totais"]
+        a1, a2 = st.columns(2)
+        a1.metric("Registros no banco", t["banco"])
+        a2.metric("Registros no cache do app", t["cache"])
+        b1, b2 = st.columns(2)
+        b1.metric("Registros com peso", t["com_peso"])
+        b2.metric("Registros com problema", t["com_problema"])
+
+        if rel["alertas"]:
+            for aviso in rel["alertas"]:
+                st.warning(aviso)
+        else:
+            st.success("Nenhum problema detectado nos dados salvos.")
+
+        if rel["pacientes"]:
+            st.markdown("**🐶 Pacientes**")
+            st.dataframe(pd.DataFrame(rel["pacientes"]).rename(columns={
+                "paciente": "Paciente", "registros": "Registros", "ultimo_registro": "Último registro",
+                "parametros_nos_graficos": "Parâmetros nos gráficos", "registros_com_peso": "Registros com peso"}),
+                hide_index=True, use_container_width=True)
+
+        filtro = st.selectbox("Filtrar por paciente", ["Todos"] + [p["paciente"] for p in rel["pacientes"]], key="dbg_pac")
+        so_problemas = st.checkbox("Mostrar só registros com problema", key="dbg_so_problemas")
+        sel = lambda lista: [x for x in lista if filtro == "Todos" or x["paciente"] == filtro]
+
+        regs = [x for x in sel(rel["registros"]) if x["problema"] or not so_problemas]
+        st.markdown(f"**📄 Registros salvos ({len(regs)})**")
+        if regs:
+            dfr = pd.DataFrame(regs)
+            for c in ("tem_peso", "entra_nos_graficos", "problema"):
+                dfr[c] = dfr[c].map(lambda v: "✅" if v else "—")
+            st.dataframe(dfr[["data", "paciente", "tipo", "medico", "n_validos", "parametros", "descartados",
+                              "tem_peso", "entra_nos_graficos", "motivo", "problema", "id"]].rename(columns={
+                "data": "Data", "paciente": "Paciente", "tipo": "Tipo", "medico": "Médico",
+                "n_validos": "Nº parâm.", "parametros": "Parâmetros", "descartados": "Descartados",
+                "tem_peso": "Tem peso?", "entra_nos_graficos": "Entra nos gráficos?", "motivo": "Motivo",
+                "problema": "Problema?", "id": "ID"}), hide_index=True, use_container_width=True)
+        else:
+            st.caption("Nenhum registro para este filtro.")
+
+        with st.expander("📈 O que o Dashboard enxerga (parâmetros por paciente)"):
+            graf = sel(rel["graficos"])
+            if graf:
+                st.dataframe(pd.DataFrame(graf).rename(columns={
+                    "paciente": "Paciente", "parametro": "Parâmetro", "pontos": "Pontos", "primeira": "Primeira data",
+                    "ultima": "Última data", "ultimo_valor": "Último valor", "unidade": "Unidade"}),
+                    hide_index=True, use_container_width=True)
+            else:
+                st.caption("Nenhum parâmetro numérico chega ao Dashboard para este filtro.")
+        with st.expander("⚖️ Pesos salvos"):
+            ps = sel(rel["pesos"])
+            if ps:
+                st.dataframe(pd.DataFrame(ps)[["paciente", "data", "peso_kg"]].rename(columns={
+                    "paciente": "Paciente", "data": "Data", "peso_kg": "Peso (kg)"}),
+                    hide_index=True, use_container_width=True)
+            else:
+                st.caption("Nenhum peso salvo para este filtro.")
+        with st.expander("⚙️ Configuração (sem expor chaves)"):
+            st.json(rel["config"])
+            st.caption("Colunas da tabela historico: " + ", ".join(rel["colunas"]))
+        with st.expander("🧠 Última leitura da IA nesta sessão"):
+            if rel.get("ultima_leitura_ia"):
+                st.json(json.loads(json.dumps(rel["ultima_leitura_ia"], default=str)))
+            else:
+                st.caption("Nenhuma leitura pendente. O conteúdo é limpo depois que o registro é guardado.")
+
+        st.download_button("⬇️ Baixar relatório (JSON)", data=json.dumps(rel, ensure_ascii=False, indent=2, default=str),
+                           file_name="relatorio_debug.json", mime="application/json", use_container_width=True)
+
+# ==========================================
 # BARRA LATERAL (PERFIL)
 # ==========================================
 with st.sidebar:
@@ -1045,6 +1293,35 @@ with st.sidebar:
         _buscar_perfil.clear()
         st.rerun()
 
+with st.sidebar:
+    if _admin_configurado():
+        st.markdown("---")
+        with st.expander("🔧 Administrador", expanded=bool(st.session_state.get("admin_ok"))):
+            if not st.session_state.get("admin_ok"):
+                tentativas = st.session_state.get("admin_tentativas", 0)
+                if tentativas >= 5:
+                    st.error("Muitas tentativas. Recarregue a página para tentar de novo.")
+                else:
+                    senha_admin = st.text_input("Senha de administrador", type="password", key="admin_senha")
+                    if st.button("Entrar", key="admin_entrar", use_container_width=True):
+                        if _senha_admin_correta(senha_admin):
+                            st.session_state.admin_ok = True
+                            st.session_state.admin_tentativas = 0
+                            st.rerun()
+                        else:
+                            st.session_state.admin_tentativas = tentativas + 1
+                            st.error("Senha incorreta.")
+            else:
+                aberto = st.session_state.get("debug_aberto", False)
+                if st.button("🙈 Ocultar relatório de debug" if aberto else "🐞 Mostrar relatório de debug",
+                             key="admin_toggle_debug", use_container_width=True):
+                    st.session_state.debug_aberto = not aberto
+                    st.rerun()
+                if st.button("🚪 Sair do modo administrador", key="admin_sair", use_container_width=True):
+                    for k in ("admin_ok", "debug_aberto", "debug_rel", "admin_tentativas"):
+                        st.session_state.pop(k, None)
+                    st.rerun()
+
 # ==========================================
 # CONTEÚDO PRINCIPAL
 # ==========================================
@@ -1058,6 +1335,9 @@ tem_groq = "GROQ_API_KEY" in st.secrets
 
 if not (tem_gemini or tem_groq):
     st.error("⚠️️ Nenhuma chave de IA (GEMINI_API_KEY ou GROQ_API_KEY) foi encontrada nos Secrets.")
+
+if st.session_state.get("admin_ok") and st.session_state.get("debug_aberto"):
+    mostrar_painel_debug(detectar_especie(raca_input))
 
 st.markdown("---")
 
@@ -1132,7 +1412,13 @@ with tab1:
                 medico_final = st.text_input("👨‍⚕️ Médico / Clínica", value=dados.get("medico", ""))
                 resumo_final = st.text_area("📝 Resumo / Medicamentos", value=dados.get("resumo", ""), height=100)
 
-                parametros_extraidos = dados.get("parametros", {})
+                parametros_extraidos = dict(dados.get("parametros", {}) or {})
+                peso_lido = parametros_extraidos.pop("Peso", None)       # o peso tem campo próprio, logo abaixo
+                peso_inicial = para_numero(peso_lido.get("valor") if isinstance(peso_lido, dict) else peso_lido)
+                peso_final = st.number_input(
+                    "⚖️ Peso (kg)", min_value=0.0, max_value=300.0, value=float(peso_inicial or 0.0),
+                    step=0.1, format="%.3f",
+                    help="Peso do animal que consta no cabeçalho. Deixe 0 se o documento não trouxer o peso.")
                 parametros_str = json.dumps(parametros_extraidos, ensure_ascii=False, indent=2)
                 parametros_finais_txt = st.text_area("📊 Parâmetros Numéricos (JSON)", value=parametros_str, help="Corrija se a IA errou algum número.")
 
@@ -1144,6 +1430,10 @@ with tab1:
                     except Exception:
                         parametros_finais = {}
                         st.toast("JSON dos parâmetros inválido: registo guardado sem valores numéricos.", icon="⚠️")
+
+                    if peso_final and peso_final > 0:
+                        parametros_finais["Peso"] = {"valor": round(float(peso_final), 3), "unidade": "kg",
+                                                     "ref_min": None, "ref_max": None}
 
                     if salvar_registro(nome_paciente, str(data_final), medico_final, tipo_final, resumo_final, parametros_finais):
                         st.session_state.dados_ia = None
@@ -1369,6 +1659,19 @@ with tab4:
         df_ex = montar_df_exames(
             df_dash_raw[df_dash_raw["paciente"].astype(str).str.strip() == paciente_dash_sel], especie_dash
         )
+
+        df_pac_dash = df_dash_raw[df_dash_raw["paciente"].astype(str).str.strip() == paciente_dash_sel].copy()
+        with st.expander("🔍 Conferir os últimos registros salvos (diagnóstico)"):
+            st.caption("Se o registro novo aparece aqui com “Tem peso?” = — ou 0 parâmetros, ele foi salvo sem o peso. "
+                       "Corrija em **Histórico → Editar**. Se nem aparece aqui, use **🔄 Atualizar dados** na barra lateral.")
+            df_pac_dash["_dt"] = converter_coluna_data(df_pac_dash["data"])
+            ult = df_pac_dash.sort_values("_dt", ascending=False).head(8)
+            st.dataframe(pd.DataFrame({
+                "Data": ult["data"].map(formatar_data_br),
+                "Tipo": ult["tipo_documento"],
+                "Nº de parâmetros": ult["parametros"].map(lambda x: len(normalizar_parametros(x))),
+                "Tem peso?": ult["parametros"].map(lambda x: "✅" if "Peso" in normalizar_parametros(x) else "—"),
+            }), hide_index=True, use_container_width=True)
 
         if df_ex.empty:
             st.info("Nenhum parâmetro numérico foi extraído nos registos deste paciente ainda.")
