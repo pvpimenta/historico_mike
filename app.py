@@ -18,6 +18,7 @@ import math
 import copy
 import hashlib
 import hmac
+import difflib
 import unicodedata
 from plotly.subplots import make_subplots
 
@@ -283,7 +284,18 @@ def _foto_para_part(img, lado_max=2400, qualidade=92):
 # ==========================================
 # FUNÇÕES DO BANCO DE DADOS (HISTÓRICO)
 # ==========================================
-def salvar_registro(paciente, data, medico, tipo_documento, resumo, parametros):
+# SQL que cria a coluna dos itens estruturados (medicamentos, achados, retornos). Rode uma vez no Supabase.
+SQL_COLUNA_ITENS = "alter table historico add column if not exists itens jsonb default '{}'::jsonb;"
+
+def _erro_coluna_itens(e):
+    t = str(e).lower()
+    return "itens" in t and any(k in t for k in ("column", "schema cache", "pgrst204", "42703"))
+
+def _marcar_coluna_itens_ausente():
+    st.session_state["coluna_itens_ausente"] = True
+    st.toast("Guardado SEM o tratamento estruturado: falta a coluna 'itens' no Supabase.", icon="⚠️")
+
+def salvar_registro(paciente, data, medico, tipo_documento, resumo, parametros, itens=None):
     try:
         dados = {
             "paciente": paciente,
@@ -293,17 +305,41 @@ def salvar_registro(paciente, data, medico, tipo_documento, resumo, parametros):
             "resumo": resumo,
             "parametros": parametros
         }
-        supabase.table("historico").insert(dados).execute()
+        itens_ok = normalizar_itens(itens)
+        if itens_ok:
+            dados["itens"] = itens_ok
+        try:
+            supabase.table("historico").insert(dados).execute()
+        except Exception as e:
+            if "itens" in dados and _erro_coluna_itens(e):      # tabela ainda sem a coluna: guarda o resto
+                dados.pop("itens")
+                supabase.table("historico").insert(dados).execute()
+                _marcar_coluna_itens_ausente()
+            else:
+                raise
         _buscar_historico.clear()
         return True
     except Exception as e:
         st.error(f"Erro ao salvar no Supabase: {e}")
         return False
 
+TAMANHO_PAGINA = 1000          # limite de linhas por consulta do Supabase
+
+def _ler_tabela_historico(pagina=TAMANHO_PAGINA, max_paginas=200):
+    """Lê a tabela inteira em páginas (o Supabase devolve no máximo 1000 linhas por consulta)."""
+    linhas, inicio = [], 0
+    for _ in range(max_paginas):
+        lote = supabase.table("historico").select("*").order("id").range(inicio, inicio + pagina - 1).execute().data or []
+        linhas += lote
+        if len(lote) < pagina:
+            break
+        inicio += pagina
+    return linhas
+
 @st.cache_data(ttl=300, show_spinner=False)
 def _buscar_historico():
-    resposta = supabase.table("historico").select("*").execute()
-    return pd.DataFrame(resposta.data) if resposta.data else pd.DataFrame()
+    linhas = _ler_tabela_historico()
+    return pd.DataFrame(linhas) if linhas else pd.DataFrame()
 
 def carregar_historico():
     try:
@@ -321,7 +357,7 @@ def excluir_registro(id_registro):
         st.error(f"Erro ao excluir do Supabase: {e}")
         return False
 
-def atualizar_registro(id_registro, paciente, data, medico, tipo_documento, resumo, parametros):
+def atualizar_registro(id_registro, paciente, data, medico, tipo_documento, resumo, parametros, itens=None):
     try:
         dados = {
             "paciente": paciente,
@@ -331,7 +367,17 @@ def atualizar_registro(id_registro, paciente, data, medico, tipo_documento, resu
             "resumo": resumo,
             "parametros": parametros
         }
-        supabase.table("historico").update(dados).eq("id", id_registro).execute()
+        if itens is not None:
+            dados["itens"] = normalizar_itens(itens)
+        try:
+            supabase.table("historico").update(dados).eq("id", id_registro).execute()
+        except Exception as e:
+            if "itens" in dados and _erro_coluna_itens(e):
+                dados.pop("itens")
+                supabase.table("historico").update(dados).eq("id", id_registro).execute()
+                _marcar_coluna_itens_ausente()
+            else:
+                raise
         _buscar_historico.clear()
         return True
     except Exception as e:
@@ -687,7 +733,7 @@ _GRUPO_HEMOGRAMA = {"Hemácias", "Hemoglobina", "Hematócrito", "VCM", "HCM", "C
 _GRUPO_BIOQUIMICA = {"Ureia", "Creatinina", "ALT (TGP)", "Fosfatase Alcalina", "Glicose", "Proteínas Totais",
                      "Proteínas Totais Plasmáticas", "Albumina", "Globulina", "Relação Albumina/Globulina", "Fósforo",
                      "Cálcio", "Cálcio Iônico", "Colesterol", "Sódio", "Potássio", "SDMA", "Bilirrubina Total"}
-_ORDEM_GRUPOS = ["Acompanhamento", "Hemograma", "Bioquímica", "Urina", "Outros"]
+_ORDEM_GRUPOS = ["Acompanhamento", "Hemograma", "Bioquímica", "Urina", "Citologia", "Outros"]
 _CONTAGENS_ABSOLUTAS = {"Neutrófilos", "Segmentados", "Bastonetes", "Linfócitos", "Monócitos", "Eosinófilos", "Basófilos"}
 _RE_PARAM_IGNORADO = re.compile(r"^(idade( |$)|numero (de )?afericoes)")
 
@@ -695,6 +741,8 @@ def grupo_parametro(nome):
     base = re.sub(r"\s*\(.*?\)\s*", "", str(nome)).strip()
     if nome in _PARAMS_ACOMPANHAMENTO:
         return "Acompanhamento"
+    if "citolog" in _chave_param(nome):
+        return "Citologia"
     if re.search(r"urin|por campo|na urina", _chave_param(nome)):
         return "Urina"
     if base in _GRUPO_HEMOGRAMA:
@@ -779,6 +827,263 @@ def normalizar_parametros(params):
         saida[nome_pad] = {"valor": valor, "unidade": unid, "ref_min": rmin, "ref_max": rmax}
     return saida
 
+# ==========================================
+# ITENS ESTRUTURADOS DA RECEITA (medicamentos, achados, retornos)
+# ==========================================
+def _hoje_br():
+    return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=-3))).date()
+
+def _s(v):
+    if v is None or (isinstance(v, float) and math.isnan(v)):
+        return ""
+    return str(v).strip()
+
+_NUMEROS_EXTENSO = {"um": 1, "uma": 1, "dois": 2, "duas": 2, "tres": 3, "quatro": 4}
+
+def parse_intervalo_horas(texto):
+    """'a cada 12 horas' -> 12 | '12h em 12h' -> 12 | 'a cada 3 dias' -> 72 | '2x ao dia' -> 12 | 'semanal' -> 168."""
+    t = _chave(_s(texto))
+    if not t:
+        return None
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*h?\s*(?:em|/)\s*\1\s*h", t)           # '12h em 12h', '8/8h'
+    if m:
+        return float(m.group(1).replace(",", "."))
+    m = re.search(r"\b(sid|bid|tid|qid)\b", t)                                   # siglas veterinárias
+    if m:
+        return {"sid": 24.0, "bid": 12.0, "tid": 8.0, "qid": 6.0}[m.group(1)]
+    m = re.search(r"\b(?:a cada|cada|de)\s+(\d+(?:[.,]\d+)?)\s*(horas?|hrs?|h|dias?|semanas?)\b", t)
+    if m:
+        n, u = float(m.group(1).replace(",", ".")), m.group(2)
+        return n * (1 if u.startswith("h") else 24 if u.startswith("d") else 168)
+    m = re.search(r"\b(\d+|uma?|dois|duas|tres|quatro)\s*(?:x|vez(?:es)?)\s*(?:ao|por|/|na|no)?\s*(dia|semana|mes)", t)
+    if m:
+        n = int(m.group(1)) if m.group(1).isdigit() else _NUMEROS_EXTENSO[m.group(1)]
+        return {"dia": 24, "semana": 168, "mes": 720}[m.group(2)] / max(n, 1)
+    if re.search(r"diari[oa]|todos os dias", t):
+        return 24.0
+    if re.search(r"semanal|toda semana", t):
+        return 168.0
+    if re.search(r"mensal", t):
+        return 720.0
+    return None
+
+def parse_duracao_dias(texto):
+    """'durante 10 dias' -> 10 | '2 semanas' -> 14 | 'contínuo' / 'até a reavaliação' -> None."""
+    if isinstance(texto, (int, float)) and not isinstance(texto, bool):
+        return float(texto) if texto > 0 else None
+    t = _chave(_s(texto))
+    if not t or re.search(r"continu|reavalia|novas recomendacoes|indefinid|ate o retorno", t):
+        return None
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(dias?|semanas?|mes(?:es)?|anos?)", t)
+    if not m:
+        return None
+    n, u = float(m.group(1).replace(",", ".")), m.group(2)
+    return n * (1 if u.startswith("d") else 7 if u.startswith("s") else 30 if u.startswith("m") else 365)
+
+def _itens_como_dict(v):
+    if isinstance(v, str):
+        try:
+            v = json.loads(v)
+        except Exception:
+            return {}
+    if isinstance(v, list):
+        return {"medicamentos": v}
+    return v if isinstance(v, dict) else {}
+
+def normalizar_itens(bruto):
+    """Padroniza o que a IA (ou o utilizador) devolveu em 'itens':
+    {"medicamentos": [...], "achados": [...], "retornos": [...]}. Devolve {} se não houver nada."""
+    d = _itens_como_dict(bruto)
+    meds, achados, retornos = [], [], []
+    for m in d.get("medicamentos") or []:
+        if not isinstance(m, dict):
+            continue
+        nome = _s(m.get("nome") or m.get("medicamento"))
+        if not nome:
+            continue
+        fases = []
+        brutas = [f for f in (m.get("fases") or []) if isinstance(f, dict)]
+        if not brutas and (m.get("frequencia") or m.get("duracao") or m.get("duracao_dias")):
+            brutas = [{"frequencia": m.get("frequencia"), "intervalo_horas": m.get("intervalo_horas"),
+                       "duracao_dias": m.get("duracao_dias"), "duracao": m.get("duracao")}]
+        for f in brutas:
+            freq = _s(f.get("frequencia"))
+            inter = para_numero(f.get("intervalo_horas"))
+            if not inter or inter <= 0:
+                inter = parse_intervalo_horas(freq)
+            dur = para_numero(f.get("duracao_dias"))
+            if dur is None or dur <= 0:
+                dur = parse_duracao_dias(f.get("duracao"))
+            fases.append({"frequencia": freq, "intervalo_horas": inter, "duracao_dias": dur if dur and dur > 0 else None})
+        ini = parse_data(m.get("inicio"))
+        meds.append({"nome": nome, "dose": _s(m.get("dose")), "via": _s(m.get("via")), "uso": _s(m.get("uso")),
+                     "inicio": ini.isoformat() if ini else "", "condicional": _s(m.get("condicional")),
+                     "observacao": _s(m.get("observacao")), "fases": fases})
+    for a in d.get("achados") or []:
+        if not isinstance(a, dict):
+            continue
+        estrutura, desc = _s(a.get("estrutura")), _s(a.get("descricao"))
+        if not (estrutura or desc):
+            continue
+        achados.append({"exame": _s(a.get("exame")), "estrutura": estrutura, "quantidade": para_numero(a.get("quantidade")),
+                        "unidade": _s(a.get("unidade")), "comparador": _s(a.get("comparador")), "descricao": desc})
+    for r in d.get("retornos") or []:
+        if not isinstance(r, dict) or not _s(r.get("descricao")):
+            continue
+        pmin, pmax, pfix = para_numero(r.get("prazo_min_dias")), para_numero(r.get("prazo_max_dias")), para_numero(r.get("prazo_dias"))
+        pmin, pmax = pmin if pmin is not None else pfix, pmax if pmax is not None else pfix
+        pmin, pmax = (pmin if pmin is not None else pmax), (pmax if pmax is not None else pmin)
+        dt = parse_data(r.get("data"))
+        retornos.append({"descricao": _s(r.get("descricao")), "prazo_min_dias": pmin, "prazo_max_dias": pmax,
+                         "data": dt.isoformat() if dt else ""})
+    saida = {}
+    if meds: saida["medicamentos"] = meds
+    if achados: saida["achados"] = achados
+    if retornos: saida["retornos"] = retornos
+    return saida
+
+def _texto_esquema(m):
+    partes = []
+    for f in m.get("fases") or []:
+        txt = f.get("frequencia") or "frequência não informada"
+        txt += f" por {f['duracao_dias']:g} dias" if f.get("duracao_dias") else " até a reavaliação / uso contínuo"
+        partes.append(txt)
+    return " → ".join(partes) if partes else "—"
+
+def _texto_prazo(r):
+    a, b = r.get("prazo_min_dias"), r.get("prazo_max_dias")
+    if a is not None and b is not None and a != b:
+        return f"{a:g}–{b:g} dias"
+    if a is not None or b is not None:
+        return f"{(a if a is not None else b):g} dias"
+    return formatar_data_br(r.get("data")) if r.get("data") else "—"
+
+def tabelas_itens(itens):
+    """Tabelas legíveis (Medicamentos, Achados, Retornos) para conferir/mostrar os itens estruturados."""
+    it, saida = normalizar_itens(itens), {}
+    if it.get("medicamentos"):
+        saida["💊 Medicamentos"] = pd.DataFrame([{
+            "Medicamento": m["nome"], "Dose": m["dose"] or "—", "Via": m["via"] or "—", "Esquema": _texto_esquema(m),
+            "Observações": " · ".join(x for x in (m["condicional"], m["observacao"]) if x) or "—"} for m in it["medicamentos"]])
+    if it.get("achados"):
+        saida["🔬 Achados"] = pd.DataFrame([{
+            "Exame": a["exame"] or "—", "Achado": a["estrutura"] or a["descricao"],
+            "Quantidade": (f"{a['comparador']} {a['quantidade']:g} {a['unidade']}".strip() if a["quantidade"] is not None
+                           else (a["descricao"] or "—"))} for a in it["achados"]])
+    if it.get("retornos"):
+        saida["🔔 Retornos e exames"] = pd.DataFrame([{"O quê": r["descricao"], "Prazo": _texto_prazo(r)} for r in it["retornos"]])
+    return saida
+
+def _data_reavaliacao(itens, data_doc):
+    """Data prevista da reavaliação (maior prazo entre os retornos 'reavaliação/retorno'), ou None."""
+    prazos = [r.get("prazo_max_dias") or r.get("prazo_min_dias") for r in itens.get("retornos", [])
+              if re.search(r"reavalia|retorn", _chave(r.get("descricao", "")))]
+    prazos = [p for p in prazos if p]
+    return data_doc + datetime.timedelta(days=int(math.ceil(max(prazos)))) if prazos else None
+
+def montar_tratamentos(df_hist):
+    """Uma linha por medicamento prescrito, com os segmentos (fases) já datados."""
+    colunas = ["registro_id", "data_doc", "medico", "medicamento", "dose", "via", "inicio", "fim", "aberto",
+               "condicional", "observacao", "esquema", "segmentos"]
+    if df_hist is None or df_hist.empty or "itens" not in df_hist.columns:
+        return pd.DataFrame(columns=colunas)
+    linhas = []
+    for _, r in df_hist.iterrows():
+        itens = normalizar_itens(r.get("itens"))
+        data_doc = parse_data(r.get("data"))
+        if not itens.get("medicamentos") or not data_doc:
+            continue
+        reav = _data_reavaliacao(itens, data_doc)
+        for m in itens["medicamentos"]:
+            inicio = parse_data(m.get("inicio")) or data_doc
+            segmentos, t, aberto = [], inicio, False
+            for f in m["fases"]:
+                dur = f.get("duracao_dias")
+                if dur:
+                    fim_seg = t + datetime.timedelta(days=int(math.ceil(dur)))
+                    segmentos.append({"fase": f, "ini": t, "fim": fim_seg, "definido": True})
+                    t = fim_seg
+                else:                                     # "até a reavaliação" / contínuo
+                    fim_seg = reav if reav and reav > t else t + datetime.timedelta(days=14)
+                    segmentos.append({"fase": f, "ini": t, "fim": fim_seg, "definido": False})
+                    aberto, t = True, fim_seg
+                    break
+            linhas.append({"registro_id": r.get("id"), "data_doc": data_doc, "medico": _s(r.get("medico")),
+                           "medicamento": m["nome"], "dose": m["dose"], "via": m["via"], "inicio": inicio,
+                           "fim": segmentos[-1]["fim"] if segmentos else None, "aberto": aberto,
+                           "condicional": m["condicional"], "observacao": m["observacao"],
+                           "esquema": _texto_esquema(m), "segmentos": segmentos})
+    return pd.DataFrame(linhas, columns=colunas)
+
+def _dias_com_dose(seg):
+    """{data: nº de doses} de um segmento; None se a frequência não foi informada."""
+    h = seg["fase"].get("intervalo_horas")
+    if not h or h <= 0:
+        return None
+    dias, saida = (seg["fim"] - seg["ini"]).days, {}
+    if h <= 24:
+        for k in range(dias):
+            saida[seg["ini"] + datetime.timedelta(days=k)] = max(1, round(24 / h))
+    else:
+        for k in range(0, dias, max(1, round(h / 24))):
+            saida[seg["ini"] + datetime.timedelta(days=k)] = 1
+    return saida
+
+def calendario_doses(trat, max_dias=60):
+    """Tabela dia x medicamento com o nº de doses do dia. Devolve (DataFrame, medicamentos sem frequência)."""
+    por_med, sem_freq = {}, []
+    for _, t in trat.iterrows():
+        dias_med = por_med.setdefault(t["medicamento"], {})
+        for seg in t["segmentos"]:
+            d = _dias_com_dose(seg)
+            if d is None:
+                sem_freq.append(t["medicamento"])
+                continue
+            for dia, n in d.items():
+                dias_med[dia] = dias_med.get(dia, 0) + n
+    todos = sorted({d for v in por_med.values() for d in v})
+    if not todos:
+        return pd.DataFrame(), sorted(set(sem_freq))
+    fim = min(todos[-1], todos[0] + datetime.timedelta(days=max_dias - 1))
+    idx = [todos[0] + datetime.timedelta(days=k) for k in range((fim - todos[0]).days + 1)]
+    df = pd.DataFrame({m: [f"{v[d]}×" if d in v else "" for d in idx] for m, v in por_med.items()}, index=idx)
+    return df, sorted(set(sem_freq))
+
+def doses_do_dia(trat, dia):
+    """[(medicamento, nº de doses)] previstas para o dia."""
+    saida = []
+    for _, t in trat.iterrows():
+        n = 0
+        for seg in t["segmentos"]:
+            if seg["ini"] <= dia < seg["fim"]:
+                n += (_dias_com_dose(seg) or {}).get(dia, 0)
+        if n:
+            saida.append((t["medicamento"], n))
+    return saida
+
+def buscar_duplicados(df_hist, paciente, data, tipo, parametros, resumo, limiar_resumo=0.85, limiar_valores=0.8):
+    """Registros JÁ salvos que parecem ser o mesmo documento: mesmo paciente, data e tipo, e
+    mesmos valores numéricos (ou, sem valores, um resumo quase igual)."""
+    if df_hist is None or df_hist.empty or "paciente" not in df_hist.columns:
+        return []
+    dia, chave_pac, chave_tipo = parse_data(data), _chave(paciente), _chave(tipo)
+    novos = {(n, round(v["valor"], 4)) for n, v in normalizar_parametros(parametros).items()}
+    achados = []
+    for _, r in df_hist.iterrows():
+        if (_chave(_s(r.get("paciente"))) != chave_pac or parse_data(r.get("data")) != dia
+                or _chave(_s(r.get("tipo_documento"))) != chave_tipo):
+            continue
+        velhos = {(n, round(v["valor"], 4)) for n, v in normalizar_parametros(r.get("parametros")).items()}
+        if novos and velhos:
+            sim, motivo, minimo = len(novos & velhos) / len(novos | velhos), "mesmos valores", limiar_valores
+        else:
+            sim = difflib.SequenceMatcher(None, _chave(resumo)[:800], _chave(_s(r.get("resumo")))[:800]).ratio()
+            motivo, minimo = "resumo quase igual", limiar_resumo
+        if sim >= minimo:
+            achados.append({"ID": r.get("id"), "Data": formatar_data_br(r.get("data")), "Tipo": _s(r.get("tipo_documento")),
+                            "Semelhança": f"{sim:.0%}", "Motivo": motivo})
+    return achados
+
 def resumir_parametros(params):
     partes = []
     for nome, bruto in _como_dict(params).items():
@@ -839,7 +1144,8 @@ def montar_df_exames(df_hist, especie="cao"):
             continue
         data = parse_data(r.get("data"))
         params = _como_dict(r.get("parametros"))
-        if not data or not params:
+        achados = normalizar_itens(r.get("itens")).get("achados", [])
+        if not data or not (params or achados):
             continue
         for nome, bruto in params.items():
             valor, unid, rmin, rmax = extrair_valor_param(bruto)
@@ -854,6 +1160,12 @@ def montar_df_exames(df_hist, especie="cao"):
                 rmax = rmax * fator if rmax is not None and abs(rmax) < 1000 else rmax
             linhas.append({"data": pd.Timestamp(data), "parametro": nome_pad, "valor": valor,
                            "unidade": unid or _UNIDADE_PADRAO.get(nome_pad, ""), "ref_min": rmin, "ref_max": rmax})
+        for a in achados:                               # ex.: "até 15 leveduras por campo" na citologia
+            if a["quantidade"] is None or not a["estrutura"]:
+                continue
+            nome_ach = f"{a['estrutura']} ({a['exame'] or 'citologia'}{', ' + a['unidade'] if a['unidade'] else ''})"
+            linhas.append({"data": pd.Timestamp(data), "parametro": nome_ach, "valor": float(a["quantidade"]),
+                           "unidade": a["unidade"], "ref_min": None, "ref_max": None})
     if not linhas:
         return vazio
 
@@ -1005,6 +1317,32 @@ def construir_fig_serie(df_ex, nomes, unidade, altura=280):
                       plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)")
     return fig
 
+def construir_fig_tratamentos(trat):
+    """Linha do tempo (Gantt) dos medicamentos: uma barra por fase do esquema."""
+    linhas = []
+    varias_receitas = trat["data_doc"].nunique() > 1
+    for _, t in trat.iterrows():
+        rotulo = t["medicamento"] + (f" ({t['data_doc'].strftime('%d/%m')})" if varias_receitas else "")
+        for seg in t["segmentos"]:
+            linhas.append({"Medicamento": rotulo, "Início": pd.Timestamp(seg["ini"]), "Fim": pd.Timestamp(seg["fim"]),
+                           "Fase": seg["fase"].get("frequencia") or "frequência não informada",
+                           "Tipo": "Duração definida" if seg["definido"] else "Até a reavaliação / contínuo (previsão)"})
+    if not linhas:
+        return None
+    df = pd.DataFrame(linhas)
+    fig = px.timeline(df, x_start="Início", x_end="Fim", y="Medicamento", color="Tipo", hover_data=["Fase"],
+                      color_discrete_map={"Duração definida": "#2E86C1",
+                                          "Até a reavaliação / contínuo (previsão)": "#85C1E9"})
+    fig.update_yaxes(autorange="reversed", title=None)
+    fig.update_xaxes(tickformat="%d/%m/%y", title=None)
+    hoje = pd.Timestamp(_hoje_br()).to_pydatetime()
+    fig.add_shape(type="line", x0=hoje, x1=hoje, y0=0, y1=1, xref="x", yref="paper", line=dict(dash="dot", color="gray"))
+    fig.add_annotation(x=hoje, y=1, xref="x", yref="paper", text="hoje", showarrow=False, yshift=10, font=dict(color="gray"))
+    fig.update_layout(height=max(260, 70 * df["Medicamento"].nunique() + 140), margin=dict(l=10, r=10, t=30, b=10),
+                      legend=dict(orientation="h", y=-0.25, title=None),
+                      plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)")
+    return fig
+
 # ==========================================
 # PROMPTS (um único pedido à IA por documento / rótulo)
 # ==========================================
@@ -1026,9 +1364,14 @@ Regras:
 - Se o documento não tiver exames numéricos (receita, consulta etc.), "parametros" contém apenas o Peso (quando existir) ou {}.
 - "tipo_documento": Receita, Exame, Atestado, Fatura ou Consulta.
 - "resumo": resumo objetivo com medicamentos (e doses), resultados fora da referência e recomendações.
+- "itens": organize o que for TEXTO da receita/consulta em 3 listas (use [] quando não houver nada):
+  * "medicamentos": um item por medicamento/produto PRESCRITO com posologia: "nome", "dose" (ex.: "6 mg", "1 mL em cada orelha"), "via" (oral, otológica, tópica...), "fases" (use mais de uma fase quando o esquema muda, ex.: "a cada 12 h por 7 dias, depois a cada 4 dias até a reavaliação"). Cada fase é {"frequencia": texto, "intervalo_horas": número (12, 24, 48, 72, 96...), "duracao_dias": número, ou null para "uso contínuo", "até o retorno/reavaliação" ou "até novas recomendações"}. "condicional": a condição para iniciar, se houver (ex.: "Iniciar após visita à Dra. Amanda"), senão "". "observacao": texto curto ou "".
+  * "achados": resultados NÃO tabelados (citologia, exame físico) com contagem: {"exame", "estrutura" (ex.: "Leveduras"), "quantidade": número ou null, "unidade" (ex.: "por campo"), "comparador": "até", "<", ">" ou "", "descricao": texto livre quando não houver número (ex.: "quantidade discreta")}.
+  * "retornos": prazos e orientações futuras, contados a partir da data do documento: {"descricao": "Retornar para reavaliação", "prazo_min_dias": 21, "prazo_max_dias": 28} (use o mesmo número nos dois quando o prazo for único).
+- Medicamentos e suplementos citados apenas como "manter o uso" (sem dose/frequência) NÃO entram em "medicamentos": cite-os só no "resumo".
 
 Formato:
-{"data": "AAAA-MM-DD", "medico": "Nome do Médico ou Clínica", "tipo_documento": "Exame", "resumo": "...", "parametros": {"Hemoglobina": {"valor": 14.2, "unidade": "g/dL", "ref_min": 12.0, "ref_max": 18.0}}}
+{"data": "AAAA-MM-DD", "medico": "Nome do Médico ou Clínica", "tipo_documento": "Exame", "resumo": "...", "parametros": {"Hemoglobina": {"valor": 14.2, "unidade": "g/dL", "ref_min": 12.0, "ref_max": 18.0}}, "itens": {"medicamentos": [{"nome": "Deflazacorte", "dose": "6 mg", "via": "oral", "fases": [{"frequencia": "a cada 48 horas", "intervalo_horas": 48, "duracao_dias": 10}, {"frequencia": "a cada 3 dias", "intervalo_horas": 72, "duracao_dias": 15}], "condicional": "", "observacao": ""}], "achados": [{"exame": "Citologia otológica", "estrutura": "Leveduras", "quantidade": 15, "unidade": "por campo", "comparador": "até", "descricao": ""}], "retornos": [{"descricao": "Repetir exames de sangue", "prazo_min_dias": 15, "prazo_max_dias": 15}]}}
 """
 
 def montar_prompt_exame(texto=None):
@@ -1107,6 +1450,7 @@ def ler_exame_com_ia(arquivo, imagem, usar_visao=True):
     if not isinstance(dados, dict):
         raise ValueError("A IA devolveu um formato inesperado. Tente novamente.")
     dados["parametros"] = normalizar_parametros(dados.get("parametros", {}))
+    dados["itens"] = normalizar_itens(dados.get("itens"))
     dados["_origem"], dados["_avisos"] = origem, avisos
     return dados
 
@@ -1157,9 +1501,9 @@ def analisar_historico_debug(df_banco, df_cache=None, especie="cao", limite_linh
     faltando = {"id", "paciente", "data", "medico", "tipo_documento", "resumo", "parametros"} - set(df.columns)
     if faltando:
         rel["alertas"].append(f"Colunas ausentes na tabela historico: {', '.join(sorted(faltando))}.")
-    if n_banco >= limite_linhas:
-        rel["alertas"].append(f"O banco devolveu {n_banco} linhas, o limite padrão de uma consulta do Supabase: "
-                              "registros mais recentes podem estar sendo cortados.")
+    if "itens" not in df.columns:
+        rel["alertas"].append("A tabela historico ainda não tem a coluna `itens` (tratamento estruturado das receitas). "
+                              "No SQL Editor do Supabase rode: " + SQL_COLUNA_ITENS)
     if df_cache is not None and "id" in df.columns and "id" in df_cache.columns:
         ids_b, ids_c = {_txt(i) for i in df["id"]}, {_txt(i) for i in df_cache["id"]}
         if ids_b - ids_c:
@@ -1215,6 +1559,7 @@ def analisar_historico_debug(df_banco, df_cache=None, especie="cao", limite_linh
             "n_validos": len(validos), "parametros": ", ".join(validos.keys()),
             "n_descartados": len(descartados), "descartados": ", ".join(descartados),
             "ignorados": ", ".join(ignorados_reg),
+            "n_itens": sum(len(v) for v in normalizar_itens(r.get("itens")).values()),
             "tem_peso": "Peso" in validos, "entra_nos_graficos": entra, "motivo": motivo, "problema": problema,
         })
         if "Peso" in validos:
@@ -1286,8 +1631,8 @@ def analisar_historico_debug(df_banco, df_cache=None, especie="cao", limite_linh
 def gerar_relatorio_debug(especie="cao"):
     """Lê o Supabase direto (sem cache), compara com o cache do app e junta dados de configuração."""
     try:
-        resp = supabase.table("historico").select("*").execute()
-        df_banco = pd.DataFrame(resp.data) if resp.data else pd.DataFrame()
+        linhas_banco = _ler_tabela_historico()
+        df_banco = pd.DataFrame(linhas_banco) if linhas_banco else pd.DataFrame()
     except Exception as e:
         return {"erro": f"Falha ao ler o banco: {e}"}
     try:
@@ -1302,6 +1647,7 @@ def gerar_relatorio_debug(especie="cao"):
         "Modelo Gemini": _modelo_gemini(),
         "Modelo Groq": str(st.secrets.get("GROQ_MODEL", "openai/gpt-oss-120b")),
         "Espécie usada nas referências": especie,
+        "Leitura do banco": f"em páginas de {TAMANHO_PAGINA} registros (sem limite de total)",
     }
     rel["ultima_leitura_ia"] = st.session_state.get("dados_ia")
     return rel
@@ -1354,9 +1700,9 @@ def mostrar_painel_debug(especie="cao"):
             dfr = pd.DataFrame(regs)
             for c in ("tem_peso", "entra_nos_graficos", "problema"):
                 dfr[c] = dfr[c].map(lambda v: "✅" if v else "—")
-            st.dataframe(dfr[["data", "paciente", "tipo", "medico", "n_validos", "parametros", "descartados", "ignorados",
+            st.dataframe(dfr[["data", "paciente", "tipo", "medico", "n_validos", "parametros", "descartados", "ignorados", "n_itens",
                               "tem_peso", "entra_nos_graficos", "motivo", "problema", "id"]].rename(columns={
-                "ignorados": "Ignorados",
+                "ignorados": "Ignorados", "n_itens": "Itens (receita)",
                 "data": "Data", "paciente": "Paciente", "tipo": "Tipo", "medico": "Médico",
                 "n_validos": "Nº parâm.", "parametros": "Parâmetros", "descartados": "Descartados",
                 "tem_peso": "Tem peso?", "entra_nos_graficos": "Entra nos gráficos?", "motivo": "Motivo",
@@ -1527,8 +1873,15 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
 # ==========================================
 # SEPARADOR 1: NOVO REGISTO
 # ==========================================
+def _banner_coluna_itens():
+    if st.session_state.get("coluna_itens_ausente"):
+        st.warning("⚠️ A tabela `historico` ainda não tem a coluna `itens`, por isso o tratamento estruturado "
+                   "(medicamentos, achados, retornos) não está sendo guardado. No SQL Editor do Supabase rode:")
+        st.code(SQL_COLUNA_ITENS, language="sql")
+
 with tab1:
     st.markdown("### 📸 Digitalizar Documento")
+    _banner_coluna_itens()
     nome_paciente = st.text_input("👤 Nome do Paciente / Pet:", value=nome_perfil)
 
     arquivo_upload = st.file_uploader("Arraste a foto ou ficheiro PDF do exame", type=["jpg", "jpeg", "png", "pdf"])
@@ -1548,6 +1901,7 @@ with tab1:
         if st.button("✨ Ler com Inteligência Artificial", use_container_width=True, type="primary"):
             with st.spinner("Lendo o documento e organizando os dados..."):
                 try:
+                    st.session_state.pop("pendente_salvar", None)
                     st.session_state.dados_ia = ler_exame_com_ia(arquivo_upload, imagem_carregada, usar_visao=tem_gemini)
                     st.toast("✅ Leitura estruturada concluída!", icon="🤖")
                 except Exception as e:
@@ -1573,6 +1927,28 @@ with tab1:
                 st.warning("A IA não encontrou valores numéricos neste exame. Confira a nitidez e o enquadramento "
                            "da foto, ou preencha os parâmetros no JSON abaixo.")
 
+            for titulo_t, df_t in tabelas_itens(dados.get("itens")).items():
+                st.markdown(f"**{titulo_t} lidos** — confira com o documento (para corrigir, edite o JSON dos itens abaixo):")
+                st.dataframe(df_t, hide_index=True, use_container_width=True)
+
+            pend = st.session_state.get("pendente_salvar")
+            if pend:
+                with st.container(border=True):
+                    st.warning("⚠️ Já existe um registo parecido (mesmo paciente, data e tipo). "
+                               "Pode ser o mesmo documento sendo guardado de novo:")
+                    st.dataframe(pd.DataFrame(pend["dups"]), hide_index=True, use_container_width=True)
+                    cd1, cd2 = st.columns(2)
+                    if cd1.button("💾 Salvar mesmo assim", key="dup_salvar", type="primary", use_container_width=True):
+                        if salvar_registro(**pend["payload"]):
+                            st.session_state.pop("pendente_salvar", None)
+                            st.session_state.dados_ia = None
+                            st.toast("Registo guardado com sucesso!", icon="🎉")
+                            st.rerun()
+                    if cd2.button("🗑️ Descartar esta leitura", key="dup_descartar", use_container_width=True):
+                        st.session_state.pop("pendente_salvar", None)
+                        st.session_state.dados_ia = None
+                        st.rerun()
+
             data_padrao = parse_data(dados.get("data", "")) or datetime.date.today()
 
             with st.form("form_confirmacao"):
@@ -1594,6 +1970,10 @@ with tab1:
                     help="Peso do animal que consta no cabeçalho. Deixe 0 se o documento não trouxer o peso.")
                 parametros_str = json.dumps(parametros_extraidos, ensure_ascii=False, indent=2)
                 parametros_finais_txt = st.text_area("📊 Parâmetros Numéricos (JSON)", value=parametros_str, help="Corrija se a IA errou algum número.")
+                with st.expander("🧾 Tratamento, achados e retornos (JSON)"):
+                    itens_txt = st.text_area(
+                        "Itens estruturados", value=json.dumps(dados.get("itens") or {}, ensure_ascii=False, indent=2),
+                        height=220, help="Medicamentos (dose e fases), achados da citologia e retornos. Corrija se a IA errou.")
 
                 confirmar = st.form_submit_button("☁️ Guardar na Nuvem", use_container_width=True)
 
@@ -1608,7 +1988,22 @@ with tab1:
                         parametros_finais["Peso"] = {"valor": round(float(peso_final), 3), "unidade": "kg",
                                                      "ref_min": None, "ref_max": None}
 
-                    if salvar_registro(nome_paciente, str(data_final), medico_final, tipo_final, resumo_final, parametros_finais):
+                    try:
+                        itens_finais = normalizar_itens(json.loads(itens_txt))
+                    except Exception:
+                        itens_finais = normalizar_itens(dados.get("itens"))
+                        st.toast("JSON dos itens inválido: usei a leitura original da IA.", icon="⚠️")
+
+                    payload = dict(paciente=nome_paciente, data=str(data_final), medico=medico_final,
+                                   tipo_documento=tipo_final, resumo=resumo_final, parametros=parametros_finais,
+                                   itens=itens_finais)
+                    dups = buscar_duplicados(carregar_historico(), nome_paciente, str(data_final), tipo_final,
+                                             parametros_finais, resumo_final)
+                    if dups:                                # não grava ainda: o utilizador decide acima do formulário
+                        st.session_state.pendente_salvar = {"payload": payload, "dups": dups}
+                        st.rerun()
+                    elif salvar_registro(**payload):
+                        st.session_state.pop("pendente_salvar", None)
                         st.session_state.dados_ia = None
                         st.toast("Registo guardado com sucesso!", icon="🎉")
                         st.rerun()
@@ -1643,6 +2038,14 @@ def modal_editar_registro(row, idx):
             st.caption("Esta secção é destinada a configurações estruturadas avançadas.")
             params_txt = json.dumps(params_atuais, ensure_ascii=False, indent=2)
             novos_params_txt = st.text_area("Parâmetros estruturados", value=params_txt, height=100, key=f"mp_{row['id']}_{idx}")
+            itens_atuais = normalizar_itens(row.get("itens")) if "itens" in row.index else None
+            novos_itens_txt = None
+            if itens_atuais is not None:
+                novos_itens_txt = st.text_area("Tratamento / achados / retornos (JSON)",
+                                               value=json.dumps(itens_atuais, ensure_ascii=False, indent=2),
+                                               height=160, key=f"mi_{row['id']}_{idx}")
+            else:
+                st.caption("A tabela ainda não tem a coluna `itens` (ver aviso na aba Adicionar Registo).")
 
         col_f1, col_f2 = st.columns([1, 1])
         with col_f1:
@@ -1654,6 +2057,13 @@ def modal_editar_registro(row, idx):
             except Exception:
                 novos_params = params_atuais
 
+            novos_itens = None
+            if novos_itens_txt is not None:
+                try:
+                    novos_itens = normalizar_itens(json.loads(novos_itens_txt))
+                except Exception:
+                    novos_itens = itens_atuais
+
             data_formatada_salvar = nova_data.isoformat()
 
             sucesso = atualizar_registro(
@@ -1663,7 +2073,8 @@ def modal_editar_registro(row, idx):
                 medico=novo_medico,
                 tipo_documento=novo_tipo,
                 resumo=novo_resumo,
-                parametros=novos_params
+                parametros=novos_params,
+                itens=novos_itens
             )
 
             if sucesso:
@@ -1748,6 +2159,9 @@ with tab2:
                                 _cols = list(_vals.columns.drop("Alerta")) if _eh_exame else ["Parâmetro", "Resultado", "Unidade"]
                                 with st.expander(f"📊 Valores registados ({len(_vals)})"):
                                     st.dataframe(_vals[_cols], hide_index=True, use_container_width=True)
+                            for _tit, _dft in tabelas_itens(row.get("itens")).items():
+                                with st.expander(f"{_tit} ({len(_dft)})"):
+                                    st.dataframe(_dft, hide_index=True, use_container_width=True)
 
                         with col_botoes:
                             st.write("")
@@ -2236,11 +2650,108 @@ with tab6:
             if btn_salvar_med:
                 if nome_remedio.strip():
                     resumo_formatado = f"Remédio: {nome_remedio} | Dose: {dosagem} | Uso: {tipo_uso} | Duração: {duracao} | Obs: {obs_med}"
-                    if salvar_registro(nome_perfil, str(data_inicio), prescrito_por, "Medicamento", resumo_formatado, {}):
+                    itens_manual = {"medicamentos": [{
+                        "nome": nome_remedio.strip(), "dose": dosagem, "uso": tipo_uso, "inicio": str(data_inicio),
+                        "observacao": obs_med,
+                        "fases": [{"frequencia": dosagem, "intervalo_horas": parse_intervalo_horas(dosagem),
+                                   "duracao_dias": parse_duracao_dias(duracao)}]}]}
+                    if salvar_registro(nome_perfil, str(data_inicio), prescrito_por, "Medicamento", resumo_formatado, {}, itens_manual):
                         st.toast("Medicamento guardado no histórico!", icon="💊")
                         st.rerun()
                 else:
                     st.warning("Por favor, introduza o nome do medicamento.")
+
+    st.markdown("---")
+    st.subheader(f"📆 Tratamentos e calendário ({nome_perfil})")
+    _banner_coluna_itens()
+    _DIAS_PT = ["seg", "ter", "qua", "qui", "sex", "sáb", "dom"]
+    df_trat_raw = carregar_historico()
+    if not df_trat_raw.empty and "paciente" in df_trat_raw.columns:
+        df_trat_raw = df_trat_raw[df_trat_raw["paciente"].astype(str).str.strip() == nome_perfil]
+    trat = montar_tratamentos(df_trat_raw)
+    if trat.empty:
+        st.info("Ainda não há tratamentos estruturados. Ao ler uma receita com a IA (aba Adicionar Registo) ou ao "
+                "guardar um medicamento aqui, a linha do tempo, o calendário de doses e os retornos aparecem neste painel.")
+    else:
+        hoje = _hoje_br()
+        doses_hoje = doses_do_dia(trat, hoje)
+        if doses_hoje:
+            st.success(f"📌 **Hoje ({hoje.strftime('%d/%m')}):** " + " · ".join(f"{m} — {n}×" for m, n in doses_hoje))
+        else:
+            st.caption(f"📌 Nenhuma dose prevista para hoje ({hoje.strftime('%d/%m')}).")
+
+        sub_t1, sub_t2, sub_t3 = st.tabs(["📆 Linha do tempo", "🗓️ Calendário de doses", "🔔 Retornos e exames"])
+        with sub_t1:
+            fig_trat = construir_fig_tratamentos(trat)
+            if fig_trat is not None:
+                st.plotly_chart(fig_trat, use_container_width=True)
+                st.caption("Barras claras = fase sem fim definido (até a reavaliação ou uso contínuo): "
+                           "o fim é uma previsão até a data da reavaliação.")
+            st.dataframe(pd.DataFrame({
+                "Receita": trat["data_doc"].map(lambda d: d.strftime("%d/%m/%Y")),
+                "Medicamento": trat["medicamento"], "Dose": trat["dose"].replace("", "—"),
+                "Via": trat["via"].replace("", "—"), "Esquema": trat["esquema"],
+                "Observações": [" · ".join(x for x in (c, o) if x) or "—" for c, o in zip(trat["condicional"], trat["observacao"])],
+            }).sort_values("Receita", ascending=False), hide_index=True, use_container_width=True)
+
+        with sub_t2:
+            receitas = trat[["registro_id", "data_doc", "medico"]].drop_duplicates("registro_id").sort_values("data_doc", ascending=False)
+            rotulos = {r.registro_id: f"{r.data_doc.strftime('%d/%m/%Y')} — {r.medico or 'sem médico'}" for r in receitas.itertuples()}
+            escolhido = st.selectbox("Receita / tratamento", list(rotulos), format_func=lambda i: rotulos[i], key="cal_receita")
+            trat_sel = trat[trat["registro_id"] == escolhido]
+            df_cal, sem_freq = calendario_doses(trat_sel)
+            if df_cal.empty:
+                st.info("Esta receita não traz frequências definidas, então não há calendário de doses.")
+            else:
+                df_show = df_cal.copy()
+                df_show.index = [("📍 " if d == hoje else "") + f"{d.strftime('%d/%m')} ({_DIAS_PT[d.weekday()]})" for d in df_cal.index]
+                st.dataframe(df_show, use_container_width=True, height=min(720, 38 * (len(df_show) + 1)))
+                st.caption("O número é a quantidade de doses previstas no dia. Fases sem fim definido aparecem até a data da reavaliação.")
+            if sem_freq:
+                st.caption("Sem frequência definida (fora do calendário): " + ", ".join(sem_freq))
+            for _, t in trat_sel[trat_sel["condicional"] != ""].iterrows():
+                st.warning(f"⚠️ {t['medicamento']}: {t['condicional']}. O calendário assume início em "
+                           f"{t['inicio'].strftime('%d/%m/%Y')}; se for outra data, ajuste o campo `inicio` em Histórico → Editar.")
+
+        with sub_t3:
+            retornos = []
+            for _, r in df_trat_raw.iterrows():
+                data_doc = parse_data(r.get("data"))
+                if not data_doc:
+                    continue
+                for i, ret in enumerate(normalizar_itens(r.get("itens")).get("retornos", [])):
+                    a, b = ret.get("prazo_min_dias"), ret.get("prazo_max_dias")
+                    d_ini = data_doc + datetime.timedelta(days=int(a)) if a is not None else parse_data(ret.get("data"))
+                    d_fim = data_doc + datetime.timedelta(days=int(b)) if b is not None else d_ini
+                    if d_ini:
+                        retornos.append({"id": r.get("id"), "i": i, "doc": data_doc, "descricao": ret["descricao"],
+                                         "ini": d_ini, "fim": d_fim or d_ini})
+            if not retornos:
+                st.info("Nenhum retorno ou exame de controle foi identificado nas receitas.")
+            else:
+                retornos.sort(key=lambda x: x["ini"])
+                for ret in retornos:
+                    if ret["fim"] < hoje:
+                        situacao = "⏳ prazo já passou"
+                    elif ret["ini"] <= hoje:
+                        situacao = "🔔 dentro do prazo, agora"
+                    else:
+                        situacao = f"📅 em {(ret['ini'] - hoje).days} dias"
+                    periodo = ret["ini"].strftime("%d/%m/%Y") + (f" a {ret['fim'].strftime('%d/%m/%Y')}" if ret["fim"] != ret["ini"] else "")
+                    c_r1, c_r2 = st.columns([4, 1.6])
+                    c_r1.markdown(f"**{ret['descricao']}** — {periodo}  \n"
+                                  f"{situacao} · receita de {ret['doc'].strftime('%d/%m/%Y')}")
+                    titulo_lemb = f"Lembrete: {ret['descricao']}"
+                    ja_existe = (not df_trat_raw.empty and ((df_trat_raw["tipo_documento"].astype(str) == titulo_lemb) &
+                                 (df_trat_raw["data"].map(parse_data) == ret["ini"])).any())
+                    if ja_existe:
+                        c_r2.caption("✅ lembrete criado")
+                    elif ret["fim"] >= hoje and c_r2.button("🔔 Criar lembrete", key=f"lemb_ret_{ret['id']}_{ret['i']}",
+                                                            use_container_width=True):
+                        if salvar_registro(nome_perfil, str(max(ret["ini"], hoje)), "Veterinário / Casa", titulo_lemb,
+                                           f"Prazo da receita de {ret['doc'].strftime('%d/%m/%Y')}", {}):
+                            st.toast("Lembrete criado!", icon="🔔")
+                            st.rerun()
 
     st.markdown("---")
     st.subheader(f"📋 Tratamentos Registados ({nome_perfil})")
