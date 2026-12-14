@@ -38,7 +38,7 @@ except ImportError:
 
 st.set_page_config(page_title="Relatório do Pet", page_icon="🐕", layout="wide")
 
-VERSAO_APP = "2.0 - Catálogo de parâmetros + fallback PubMed"
+VERSAO_APP = "2.1 - Duplicatas, gráficos sob escolha e análise cruzada"
 
 # ==========================================
 # DATAS: PADRÃO BRASILEIRO (DD/MM/AAAA)
@@ -308,7 +308,21 @@ def _marcar_coluna_itens_ausente():
     st.session_state["coluna_itens_ausente"] = True
     st.toast("Guardado SEM o tratamento estruturado: falta a coluna 'itens' no Supabase.", icon="⚠️")
 
-def salvar_registro(paciente, data, medico, tipo_documento, resumo, parametros, itens=None):
+def _registro_identico_no_banco(dados):
+    """Pergunta ao BANCO (sem usar o cache) se já existe um registro igual: mesmo paciente, data, tipo,
+    clínica, resumo e valores. Protege contra duplo clique, reenvio após erro de rede e rerun do Streamlit."""
+    try:
+        linhas = (supabase.table("historico").select("*").eq("paciente", dados["paciente"])
+                  .eq("data", dados["data"]).eq("tipo_documento", dados["tipo_documento"]).execute().data or [])
+    except Exception:
+        return False                                  # na dúvida, deixa gravar (o aviso de semelhança continua valendo)
+    novos, resumo, medico = _assinatura_valores(dados.get("parametros")), _s(dados.get("resumo")), _s(dados.get("medico"))
+    if not novos and not resumo:
+        return False                                  # registro vazio não prova repetição
+    return any(_s(r.get("resumo")) == resumo and _s(r.get("medico")) == medico
+               and _assinatura_valores(r.get("parametros")) == novos for r in linhas)
+
+def salvar_registro(paciente, data, medico, tipo_documento, resumo, parametros, itens=None, forcar=False):
     try:
         dados = {
             "paciente": paciente,
@@ -318,6 +332,10 @@ def salvar_registro(paciente, data, medico, tipo_documento, resumo, parametros, 
             "resumo": resumo,
             "parametros": parametros
         }
+        if not forcar and _registro_identico_no_banco(dados):
+            _buscar_historico.clear()
+            st.toast("Este registo já estava guardado — não foi duplicado.", icon="♻️")
+            return True
         itens_ok = normalizar_itens(itens)
         if itens_ok:
             dados["itens"] = itens_ok
@@ -333,6 +351,7 @@ def salvar_registro(paciente, data, medico, tipo_documento, resumo, parametros, 
         _buscar_historico.clear()
         return True
     except Exception as e:
+        _buscar_historico.clear()      # o insert pode ter sido aceito mesmo com erro na resposta: força reler o banco
         st.error(f"Erro ao salvar no Supabase: {e}")
         return False
 
@@ -1274,56 +1293,95 @@ def doses_do_dia(trat, dia):
             saida.append((t["medicamento"], n))
     return saida
 
+def _assinatura_valores(parametros):
+    """'Impressão digital' dos números de um registro: {(parâmetro, valor, unidade)}."""
+    return {(_chave_param(n), round(v["valor"], 4), _chave(v.get("unidade", "")))
+            for n, v in normalizar_parametros(parametros).items()}
+
+def _dict_registro(r):
+    return dict(paciente=_s(r.get("paciente")), data=r.get("data"), tipo=_s(r.get("tipo_documento")),
+                medico=_s(r.get("medico")), parametros=r.get("parametros"), resumo=_s(r.get("resumo")))
+
+def _similaridade_registros(a, b, limiar_resumo=0.85, limiar_valores=0.8):
+    """Dois registros (dicts com paciente, data, tipo, medico, parametros, resumo) parecem o mesmo documento?
+    Devolve (semelhança, motivo) ou None.
+    - Mesmo paciente e mesma data são obrigatórios; clínicas/médicos informados e diferentes = não é cópia.
+    - Com valores numéricos nos dois: compara parâmetro + valor + unidade. O TIPO só precisa coincidir quando
+      há poucos valores (< 3), porque a IA pode nomear o mesmo exame de formas diferentes
+      ('Hemograma' x 'Exame de sangue') e o aviso não podia depender disso.
+    - Sem valores: mesmo tipo e resumo quase igual (dois resumos vazios não provam nada)."""
+    if _chave(a["paciente"]) != _chave(b["paciente"]) or parse_data(a["data"]) != parse_data(b["data"]):
+        return None
+    ma, mb = _chave(a.get("medico", "")), _chave(b.get("medico", ""))
+    if ma and mb and ma != mb:
+        return None
+    va, vb = _assinatura_valores(a["parametros"]), _assinatura_valores(b["parametros"])
+    mesmo_tipo = _chave(a["tipo"]) == _chave(b["tipo"])
+    if va and vb:
+        if not mesmo_tipo and min(len(va), len(vb)) < 3:
+            return None
+        sim = len(va & vb) / len(va | vb)
+        return (sim, "mesmos parâmetros, valores e unidades") if sim >= limiar_valores else None
+    if not mesmo_tipo:
+        return None
+    ra, rb = _chave(a["resumo"])[:800], _chave(b["resumo"])[:800]
+    sim = difflib.SequenceMatcher(None, ra, rb).ratio() if ra and rb else 0.0
+    return (sim, "resumo quase igual") if sim >= limiar_resumo else None
+
 def buscar_duplicados(df_hist, paciente, data, tipo, parametros, resumo,
                       limiar_resumo=0.85, limiar_valores=0.8, medico=""):
-    """Procura possíveis cópias do mesmo documento, sem confundir unidades ou clínicas.
-
-    A função apenas sinaliza possíveis duplicatas: o utilizador ainda pode confirmar
-    que são duas medições/documentos legítimos feitos no mesmo dia.
-    """
+    """Registros JÁ salvos que parecem ser o mesmo documento que está para ser guardado.
+    Só sinaliza: o utilizador ainda pode confirmar que são dois documentos/medições legítimos."""
     if df_hist is None or df_hist.empty or "paciente" not in df_hist.columns:
         return []
-    dia, chave_pac, chave_tipo = parse_data(data), _chave(paciente), _chave(tipo)
-    chave_medico = _chave(medico)
-
-    def assinatura(params):
-        normalizados = normalizar_parametros(params)
-        return {
-            (_chave_param(nome), round(v["valor"], 4), _chave(v.get("unidade", "")))
-            for nome, v in normalizados.items()
-        }
-
-    novos = assinatura(parametros)
-    resumo_novo = _chave(resumo)[:800]
+    novo = dict(paciente=paciente, data=data, tipo=tipo, medico=medico, parametros=parametros, resumo=resumo)
     achados = []
     for _, r in df_hist.iterrows():
-        if (_chave(_s(r.get("paciente"))) != chave_pac
-                or parse_data(r.get("data")) != dia
-                or _chave(_s(r.get("tipo_documento"))) != chave_tipo):
-            continue
-
-        # Quando ambos os documentos informam clínica/médico e são diferentes,
-        # não os classificamos como duplicados automaticamente.
-        medico_antigo = _chave(_s(r.get("medico")))
-        if chave_medico and medico_antigo and chave_medico != medico_antigo:
-            continue
-
-        velhos = assinatura(r.get("parametros"))
-        if novos and velhos:
-            sim = len(novos & velhos) / len(novos | velhos)
-            motivo, minimo = "mesmos parâmetros, valores e unidades", limiar_valores
-        else:
-            resumo_antigo = _chave(_s(r.get("resumo")))[:800]
-            # Dois resumos vazios não constituem evidência de duplicidade.
-            sim = (difflib.SequenceMatcher(None, resumo_novo, resumo_antigo).ratio()
-                   if resumo_novo and resumo_antigo else 0.0)
-            motivo, minimo = "resumo quase igual", limiar_resumo
-
-        if sim >= minimo:
-            achados.append({"ID": r.get("id"), "Data": formatar_data_br(r.get("data")),
-                            "Tipo": _s(r.get("tipo_documento")),
+        res = _similaridade_registros(novo, _dict_registro(r), limiar_resumo, limiar_valores)
+        if res:
+            sim, motivo = res
+            achados.append({"ID": r.get("id"), "Data": formatar_data_br(r.get("data")), "Tipo": _s(r.get("tipo_documento")),
                             "Semelhança": f"{sim:.0%}", "Motivo": motivo})
     return achados
+
+def _pontuacao_registro(r):
+    """Qual cópia manter: a mais completa (itens, nº de valores) e, em empate, a salva por último."""
+    return (1 if normalizar_itens(r.get("itens")) else 0, len(_assinatura_valores(r.get("parametros"))),
+            _s(r.get("created_at")), _s(r.get("id")))
+
+def grupos_duplicados(df_hist, paciente):
+    """Grupos de registros JÁ salvos de um paciente que parecem o mesmo documento repetido.
+    Cada grupo é uma lista; o primeiro item é a cópia a MANTER e os demais são as repetidas."""
+    if df_hist is None or df_hist.empty or "paciente" not in df_hist.columns:
+        return []
+    chave_pac, por_dia = _chave(paciente), {}
+    for _, r in df_hist.iterrows():
+        if _chave(_s(r.get("paciente"))) != chave_pac or re.search(TIPO_FAIXA, _s(r.get("tipo_documento")), re.I):
+            continue
+        dia = parse_data(r.get("data"))
+        if dia:
+            por_dia.setdefault(dia, []).append(r)
+    grupos = []
+    for lista in por_dia.values():
+        if len(lista) < 2:
+            continue
+        pai = list(range(len(lista)))
+        def achar(i, pai=pai):
+            while pai[i] != i:
+                pai[i] = pai[pai[i]]
+                i = pai[i]
+            return i
+        for i in range(len(lista)):
+            for j in range(i + 1, len(lista)):
+                if _similaridade_registros(_dict_registro(lista[i]), _dict_registro(lista[j])):
+                    pai[achar(i)] = achar(j)
+        comps = {}
+        for i, r in enumerate(lista):
+            comps.setdefault(achar(i), []).append(r)
+        for membros in comps.values():
+            if len(membros) > 1:
+                grupos.append(sorted(membros, key=_pontuacao_registro, reverse=True))
+    return grupos
 
 def resumir_parametros(params):
     partes = []
@@ -1464,6 +1522,12 @@ def montar_df_exames(df_hist, especie="cao"):
     df = df.sort_values("data", kind="stable")
     if "registro_id" in df.columns:
         df = df.drop_duplicates(subset=["registro_id", "parametro"], keep="last")
+    # O MESMO documento salvo mais de uma vez gera registros diferentes com data, parâmetro, valor e unidade
+    # idênticos: isso não acrescenta informação (só infla n, média e desvio), então vale uma única vez.
+    # Aferições (peso, pressão...) ficam de fora: duas pressões iguais no mesmo dia são duas medidas reais.
+    # Valores DIFERENTES no mesmo dia continuam preservados como medições separadas.
+    repetido = df.duplicated(subset=["data", "parametro", "valor", "unidade"], keep="last")
+    df = df[~(repetido & ~df["parametro"].isin(_PARAMS_ACOMPANHAMENTO))]
     # Não junta, por exemplo, g/dL com mg/dL na mesma curva. Séries com unidade
     # ausente também ficam separadas quando existem observações com unidade conhecida.
     for nome_base, grupo_unidades in df.groupby("parametro", sort=False):
@@ -2208,6 +2272,361 @@ Retorne JSON válido com esta estrutura:
 
 
 # ==========================================
+# TABELA DO DIA (MÉDIA E MEDIANA) E CRUZAMENTO DE PARÂMETROS COM MEDICAMENTOS
+# ==========================================
+def nomes_pressao_presentes(df_ex):
+    """Nomes de pressão arterial que existem nos dados, na ordem padrão."""
+    return [n for n in _PARAMS_ACOMPANHAMENTO if n.startswith("Pressão") and (df_ex["parametro"] == n).any()]
+
+def tabela_medidas_diarias(df_ex, nomes):
+    """Uma linha por dia e parâmetro: nº de aferições, média, mediana, faixa e os valores do dia.
+    Serve para o que é medido várias vezes no mesmo dia, como a pressão arterial."""
+    colunas = ["Data", "Parâmetro", "Aferições", "Média", "Mediana", "Mín–Máx", "Valores do dia"]
+    if df_ex is None or df_ex.empty:
+        return pd.DataFrame(columns=colunas)
+    d = df_ex[df_ex["parametro"].isin(nomes)]
+    ordem = {n: i for i, n in enumerate(nomes)}
+    linhas = []
+    for (dia, nome), g in d.groupby(["data", "parametro"], sort=False):
+        v = [float(x) for x in g["valor"]]
+        s = pd.Series(v)
+        linhas.append({"_dia": dia, "_ord": ordem.get(nome, 99), "Data": dia.strftime(FORMATO_DATA_BR), "Parâmetro": nome,
+                       "Aferições": len(v), "Média": round(float(s.mean()), 1), "Mediana": round(float(s.median()), 1),
+                       "Mín–Máx": f"{min(v):g}–{max(v):g}" if len(v) > 1 else f"{v[0]:g}",
+                       "Valores do dia": ", ".join(f"{x:g}" for x in v)})
+    if not linhas:
+        return pd.DataFrame(columns=colunas)
+    out = pd.DataFrame(linhas).sort_values(["_dia", "_ord"], ascending=[False, True], kind="stable")
+    return out.drop(columns=["_dia", "_ord"]).reset_index(drop=True)
+
+def _valores_por_dia(df_ex, parametro):
+    """Mediana diária de um parâmetro (várias aferições no mesmo dia contam como um dia só)."""
+    g = df_ex[df_ex["parametro"] == parametro]
+    return g.groupby("data")["valor"].median().sort_index()
+
+def perfil_parametros(df_ex, tend):
+    """Um dicionário por parâmetro com o estado atual e o que o torna 'alterado':
+    fora da faixa no último exame, piorando ou fora da faixa de forma persistente."""
+    mapa = {r["parametro"]: r for _, r in tend.iterrows()} if tend is not None and not tend.empty else {}
+    saida = []
+    for p, g in df_ex.groupby("parametro"):
+        g = g.sort_values("data", kind="stable")
+        ult = g.iloc[-1]
+        rmin, rmax = ult["ref_min"], ult["ref_max"]
+        tem_ref = ref_valida(rmin, rmax)
+        situacao = classificar_valor(ult["valor"], rmin, rmax)
+        tr = mapa.get(p)
+        fora = situacao in ("abaixo", "acima")
+        piorando = bool(tr is not None and tr["evolucao"] == "piorando" and int(tr["n"]) >= 2)
+        persistente = bool(tr is not None and int(tr["fora_seguidas"]) >= 2)
+        diario = g.groupby("data")["valor"].median().sort_index()
+        pct = None if tr is None or pd.isna(tr["delta_pct"]) else float(tr["delta_pct"])
+        saida.append({
+            "parametro": p, "grupo": ult["grupo"], "unidade": str(ult["unidade"] or ""),
+            "ultimo_valor": float(ult["valor"]), "data_ultimo": pd.Timestamp(ult["data"]),
+            "ref_min": float(rmin) if tem_ref else None, "ref_max": float(rmax) if tem_ref else None,
+            "situacao": situacao, "evolucao": str(tr["evolucao"]) if tr is not None else "—",
+            "variacao_pct": pct, "dias": int(len(diario)),
+            "gravidade": _dist_faixa(float(ult["valor"]), float(rmin), float(rmax)) if tem_ref else 0.0,
+            "alterado": bool(fora or piorando or persistente),
+            "historico": [{"data": d.strftime(FORMATO_DATA_BR), "valor": float(v)} for d, v in diario.tail(6).items()],
+        })
+    return saida
+
+def medicamentos_para_cruzamento(trat, dia_ref):
+    """Medicamentos prescritos, sem repetições (mesmo nome, dose e início), marcando os que estavam em uso em dia_ref."""
+    if trat is None or trat.empty:
+        return []
+    dia_ref, vistos, saida = pd.Timestamp(dia_ref), set(), []
+    for _, t in trat.sort_values("inicio").iterrows():
+        chave = (_chave(t["medicamento"]), _chave(t["dose"]), t["inicio"])
+        if chave in vistos:
+            continue
+        vistos.add(chave)
+        ini = pd.Timestamp(t["inicio"])
+        fim = None if t["fim"] is None or pd.isna(t["fim"]) else pd.Timestamp(t["fim"])
+        saida.append({"medicamento": _s(t["medicamento"]), "dose": _s(t["dose"]), "via": _s(t["via"]),
+                      "esquema": _s(t["esquema"]), "condicional": _s(t["condicional"]), "aberto": bool(t["aberto"]),
+                      "_ini": ini, "_fim": fim, "em_uso_na_ultima_coleta": bool(ini <= dia_ref and (fim is None or dia_ref <= fim))})
+    return saida
+
+def cruzar_medicamentos_parametros(df_ex, meds, parametros):
+    """Para cada medicamento x parâmetro com medições dos DOIS lados do início do tratamento:
+    último valor antes, valor mais recente depois e se o parâmetro se aproximou ou se afastou da faixa.
+    É só observação temporal: não prova que o medicamento causou a mudança."""
+    colunas = ["Medicamento", "Início", "Parâmetro", "Antes (data)", "Antes", "Depois (data)", "Depois", "Δ", "Δ %", "Em relação à faixa"]
+    linhas = []
+    for m in meds:
+        for p in parametros:
+            s = _valores_por_dia(df_ex, p)
+            antes, depois = s[s.index < m["_ini"]], s[s.index >= m["_ini"]]
+            if antes.empty or depois.empty:
+                continue
+            va, vd = float(antes.iloc[-1]), float(depois.iloc[-1])
+            ult = df_ex[df_ex["parametro"] == p].sort_values("data", kind="stable").iloc[-1]
+            if ref_valida(ult["ref_min"], ult["ref_max"]):
+                da, dd = _dist_faixa(va, ult["ref_min"], ult["ref_max"]), _dist_faixa(vd, ult["ref_min"], ult["ref_max"])
+                rel = "🟢 aproximou-se" if dd < da - 0.05 else ("🔴 afastou-se" if dd > da + 0.05 else "⚪ sem mudança")
+            else:
+                rel = "—"
+            linhas.append({"Medicamento": f"{m['medicamento']} {m['dose']}".strip(), "Início": m["_ini"].strftime(FORMATO_DATA_BR),
+                           "Parâmetro": p, "Antes (data)": antes.index[-1].strftime(FORMATO_DATA_BR), "Antes": va,
+                           "Depois (data)": depois.index[-1].strftime(FORMATO_DATA_BR), "Depois": vd, "Δ": vd - va,
+                           "Δ %": (vd - va) / abs(va) * 100 if va else None, "Em relação à faixa": rel})
+    return pd.DataFrame(linhas, columns=colunas)
+
+def _nome_base_param(parametro):
+    return re.sub(r"\s+\[[^]]+\]$", "", str(parametro)).strip()
+
+def buscar_literatura_cruzada(alterados, meds, especie, max_params=5, por_param=3, por_med=2, max_meds=3):
+    """Busca artigos para (1) cada parâmetro alterado, (2) o padrão combinado dos dois mais alterados e
+    (3) cada medicamento escolhido. Falhas de uma consulta não derrubam as demais.
+    Devolve (artigos sem repetição, lista de erros)."""
+    taxon = "cat OR feline" if especie == "gato" else "dog OR canine"
+    topo = alterados[:max_params]
+    consultas = [(a["parametro"], termos_busca_veterinaria(a["parametro"], a["situacao"], especie), por_param) for a in topo]
+    if len(topo) >= 2:
+        b1, b2 = (_TERMOS_LITERATURA_VET.get(_nome_base_param(a["parametro"]), _nome_base_param(a["parametro"])) for a in topo[:2])
+        consultas.append((f"padrão combinado: {topo[0]['parametro']} + {topo[1]['parametro']}",
+                          f"({b1}) AND ({b2}) AND ({taxon})", 3))
+    for m in meds[:max_meds]:
+        consultas.append((f"medicamento: {m['medicamento']}",
+                          f"({m['medicamento']}) AND (adverse effects OR laboratory OR hematology OR serum biochemistry) AND ({taxon})",
+                          por_med))
+    artigos, vistos, erros = [], set(), []
+    for rotulo, consulta, limite in consultas:
+        try:
+            achados = buscar_artigos_europepmc(consulta, limite=limite)
+        except Exception as e:
+            erros.append(f"{rotulo}: {str(e)[:160]}")
+            continue
+        for a in achados:
+            chave = a.get("doi") or a.get("pmid") or _chave(a.get("titulo", ""))
+            if chave in vistos:
+                continue
+            vistos.add(chave)
+            artigos.append(dict(a, _consulta=rotulo))
+    if consultas and len(erros) == len(consultas):
+        raise RuntimeError("Nenhuma consulta à literatura funcionou. " + " | ".join(erros[:2]))
+    return artigos[:20], erros
+
+def gerar_sintese_cruzada_literatura(especie, perfil, meds, cruzamentos, artigos):
+    """Síntese que considera TODOS os parâmetros alterados e os medicamentos ao mesmo tempo,
+    apoiada somente nos artigos recuperados. Não diagnostica nem sugere mudar tratamento."""
+    fontes = [{"id": i, "consulta": a.get("_consulta"), "titulo": a.get("titulo"), "ano": a.get("ano"),
+               "revista": a.get("revista"), "resumo": a.get("resumo", "")[:1500]}
+              for i, a in enumerate(artigos, start=1) if a.get("resumo")]
+    perfil_ia = [{k: x[k] for k in ("parametro", "grupo", "unidade", "ultimo_valor", "ref_min", "ref_max", "situacao",
+                                    "evolucao", "variacao_pct", "dias", "historico")} | {"data_ultimo": x["data_ultimo"].strftime(FORMATO_DATA_BR)}
+                 for x in perfil]
+    meds_ia = [{"medicamento": m["medicamento"], "dose": m["dose"], "via": m["via"], "esquema": m["esquema"],
+                "inicio": m["_ini"].strftime(FORMATO_DATA_BR), "fim": m["_fim"].strftime(FORMATO_DATA_BR) if m["_fim"] is not None else None,
+                "em_uso_na_ultima_coleta": m["em_uso_na_ultima_coleta"]} for m in meds]
+    cruz_ia = [] if cruzamentos is None or cruzamentos.empty else [
+        {k: (None if pd.isna(v) else (round(float(v), 3) if isinstance(v, (int, float)) else str(v))) for k, v in linha.items()}
+        for linha in cruzamentos.to_dict("records")]
+    prompt = f"""Você é um assistente de apoio à leitura de exames veterinários. Não é o médico-veterinário.
+Analise os parâmetros alterados EM CONJUNTO, como um padrão, e não um por um. Considere também os medicamentos
+em uso. Não faça diagnóstico, não prescreva e NUNCA sugira iniciar, suspender ou mudar a dose de um medicamento:
+quando um medicamento puder influenciar um exame, apenas aponte isso para ser discutido com o veterinário.
+Afirmações causais só podem se apoiar nas publicações fornecidas (cite pelos IDs numéricos). A comparação
+"antes e depois do início do medicamento" é só observação no tempo e não prova causa. Se as publicações
+não sustentarem uma relação, diga que a evidência recuperada é insuficiente. Aponte também quais parâmetros
+alterados NÃO ficam explicados pelas hipóteses levantadas. Uma única medição não demonstra doença; considere
+unidades, a referência do laboratório e a evolução no tempo.
+
+ESPÉCIE: {especie}
+PARÂMETROS ALTERADOS (dados anonimizados):
+{json.dumps(perfil_ia, ensure_ascii=False)}
+MEDICAMENTOS PRESCRITOS:
+{json.dumps(meds_ia, ensure_ascii=False)}
+ANTES E DEPOIS DO INÍCIO DE CADA MEDICAMENTO:
+{json.dumps(cruz_ia, ensure_ascii=False)}
+PUBLICAÇÕES RECUPERADAS:
+{json.dumps(fontes, ensure_ascii=False)}
+
+Retorne JSON válido com esta estrutura:
+{{
+  "interpretacao_integrada": "síntese curta e cautelosa do conjunto de alterações",
+  "padroes_entre_parametros": [{{"padrao":"nome do padrão", "parametros_envolvidos":["..."], "leitura":"o que a combinação sugere fisiologicamente", "evidencia":"mais consistente|moderada|limitada|insuficiente", "fontes":[1]}}],
+  "possiveis_causas": [{{"causa":"nome", "parametros_que_explica":["..."], "parametros_que_nao_explica":["..."], "relacao":"explicação fisiológica", "evidencia":"mais consistente|moderada|limitada|insuficiente", "fontes":[1], "o_que_diferenciar":"dados ou exames que ajudam o veterinário a distinguir"}}],
+  "medicamentos_e_exames": [{{"medicamento":"nome", "parametros_possivelmente_relacionados":["..."], "relacao":"efeito descrito na literatura e/ou associação temporal observada", "evidencia":"mais consistente|moderada|limitada|insuficiente", "fontes":[1], "observacao":"o que discutir com o veterinário"}}],
+  "contextos_que_podem_influenciar": ["fatores pré-analíticos, dieta, hidratação, condições fisiológicas"],
+  "dados_que_faltam": ["informações que impedem interpretar com segurança"],
+  "pontos_para_discutir_com_o_veterinario": ["perguntas ou exames complementares"],
+  "limites_da_analise": "o que não pode ser concluído com os dados disponíveis"
+}}
+"""
+    return executar_ia_com_fallback(prompt, json_mode=True, usar_cache=False)
+
+def _limpar_multiselect(chave, opcoes):
+    """Remove do estado do widget valores que já não existem nas opções (evita erro após mudar os dados)."""
+    if chave in st.session_state and isinstance(st.session_state[chave], list):
+        st.session_state[chave] = [v for v in st.session_state[chave] if v in opcoes]
+
+def mostrar_sintese_cruzada(analise, artigos):
+    if not isinstance(analise, dict):
+        st.write(analise)
+        return
+
+    def _fontes(ids):
+        validas = [artigos[int(j) - 1] for j in (ids or []) if str(j).isdigit() and 1 <= int(j) <= len(artigos)]
+        if validas:
+            st.markdown("**Fontes:**")
+            for f in validas:
+                st.markdown(f"- [{f.get('titulo', 'Publicação')}]({f['url']}) ({f.get('ano') or 's.d.'})")
+
+    def _lista(valor):
+        return [str(x) for x in valor] if isinstance(valor, list) else ([str(valor)] if valor else [])
+
+    if analise.get("interpretacao_integrada"):
+        st.write(analise["interpretacao_integrada"])
+    for titulo, chave, campo_titulo in (("🧩 Padrões entre os parâmetros", "padroes_entre_parametros", "padrao"),
+                                        ("🧭 Possíveis causas (consideradas em conjunto)", "possiveis_causas", "causa"),
+                                        ("💊 Medicamentos e exames", "medicamentos_e_exames", "medicamento")):
+        itens = analise.get(chave) or []
+        if not itens:
+            continue
+        st.markdown(f"##### {titulo}")
+        for it in itens:
+            if not isinstance(it, dict):
+                st.markdown(f"- {it}")
+                continue
+            with st.expander(str(it.get(campo_titulo) or "Item sem nome")):
+                for rotulo, campo in (("Parâmetros envolvidos", "parametros_envolvidos"),
+                                      ("Parâmetros que esta hipótese explica", "parametros_que_explica"),
+                                      ("Parâmetros que ela NÃO explica", "parametros_que_nao_explica"),
+                                      ("Parâmetros possivelmente relacionados", "parametros_possivelmente_relacionados")):
+                    if _lista(it.get(campo)):
+                        st.markdown(f"**{rotulo}:** " + ", ".join(_lista(it.get(campo))))
+                for campo in ("leitura", "relacao"):
+                    if it.get(campo):
+                        st.write(it[campo])
+                if it.get("evidencia"):
+                    st.caption("Força da evidência indicada pela síntese: " + str(it["evidencia"]))
+                if it.get("o_que_diferenciar"):
+                    st.markdown("**O que ajuda a diferenciar:** " + str(it["o_que_diferenciar"]))
+                if it.get("observacao"):
+                    st.markdown("**Para discutir com o veterinário:** " + str(it["observacao"]))
+                _fontes(it.get("fontes"))
+    for rotulo, chave in (("Contextos que podem influenciar", "contextos_que_podem_influenciar"),
+                          ("Dados que ainda faltam", "dados_que_faltam"),
+                          ("Pontos para discutir com o veterinário", "pontos_para_discutir_com_o_veterinario")):
+        itens = _lista(analise.get(chave))
+        if itens:
+            st.markdown(f"**{rotulo}**")
+            for it in itens:
+                st.markdown(f"- {it}")
+    if analise.get("limites_da_analise"):
+        st.info("Limites: " + str(analise["limites_da_analise"]))
+
+def renderizar_analise_cruzada(paciente, especie, df_ex, df_hist_pac, tend):
+    """Análise de possíveis causas que cruza TODOS os parâmetros alterados entre si e com os medicamentos."""
+    perfil = perfil_parametros(df_ex, tend)
+    alterados = sorted([x for x in perfil if x["alterado"]], key=lambda x: (-x["gravidade"], x["parametro"]))
+    if not alterados:
+        st.info("Nenhum parâmetro está fora da faixa, piorando ou fora da faixa de forma persistente. "
+                "Para investigar um parâmetro específico, use **Investigar um único parâmetro**.")
+        return
+    st.markdown("#### 🔀 Parâmetros alterados, considerados em conjunto")
+    st.caption("Fora da faixa no último exame, piorando ou fora da faixa de forma persistente, do mais distante da faixa para o menos distante.")
+    st.dataframe(pd.DataFrame([{
+        "Parâmetro": x["parametro"], "Último valor": f"{x['ultimo_valor']:g} {x['unidade']}".strip(),
+        "Referência": f"{x['ref_min']:g} – {x['ref_max']:g}" if x["ref_min"] is not None else "—",
+        "Situação": ROTULO_STATUS[x["situacao"]], "Evolução": ROTULO_EVOLUCAO.get(x["evolucao"], "—"),
+        "Data": x["data_ultimo"].strftime(FORMATO_DATA_BR), "Dias medidos": x["dias"]} for x in alterados]),
+        hide_index=True, use_container_width=True)
+
+    nomes = [x["parametro"] for x in alterados]
+    chave_p = f"lit_cruz_params_{paciente}"
+    _limpar_multiselect(chave_p, nomes)
+    escolhidos = st.multiselect("Parâmetros incluídos no cruzamento (máximo 6)", nomes, default=nomes[:6], key=chave_p)
+    if len(escolhidos) > 6:
+        st.warning("Mais de 6 parâmetros: usando os 6 mais distantes da faixa.")
+    sel = [x for x in alterados if x["parametro"] in escolhidos][:6]
+    if not sel:
+        st.info("Escolha ao menos um parâmetro para cruzar.")
+        return
+
+    dia_ref = max(x["data_ultimo"] for x in sel)
+    meds = medicamentos_para_cruzamento(montar_tratamentos(df_hist_pac), dia_ref)
+    meds_sel = []
+    if meds:
+        rotulos = {}
+        for m in meds:
+            rotulos[f"{m['medicamento']} · {m['dose'] or 'dose não informada'} · início {m['_ini'].strftime(FORMATO_DATA_BR)}"] = m
+        chave_m = f"lit_cruz_meds_{paciente}"
+        _limpar_multiselect(chave_m, list(rotulos))
+        padrao_m = [r for r, m in rotulos.items() if m["em_uso_na_ultima_coleta"]]
+        esc_m = st.multiselect("Medicamentos incluídos no cruzamento", list(rotulos), default=padrao_m, key=chave_m,
+                               help="Já vêm marcados os que estavam em uso na data do exame mais recente. "
+                                    "Inclua outros se quiser ver o antes e depois do início de cada um.")
+        meds_sel = [rotulos[r] for r in esc_m]
+    else:
+        st.caption("Nenhum medicamento estruturado foi encontrado. Receitas lidas pela IA ou cadastradas em Medicamentos entram aqui.")
+
+    cruz = cruzar_medicamentos_parametros(df_ex, meds_sel, [x["parametro"] for x in sel])
+    if meds_sel and cruz.empty:
+        st.caption("Não há medições antes e depois do início dos medicamentos escolhidos para esses parâmetros.")
+    elif not cruz.empty:
+        with st.expander("💊 Medicamento × parâmetro: valor antes e depois do início", expanded=True):
+            st.dataframe(cruz, hide_index=True, use_container_width=True, column_config={
+                "Antes": st.column_config.NumberColumn(format="%g"), "Depois": st.column_config.NumberColumn(format="%g"),
+                "Δ": st.column_config.NumberColumn(format="%+.2f"), "Δ %": st.column_config.NumberColumn(format="%+.1f%%")})
+            st.caption("É só uma observação no tempo: outros fatores (dieta, hidratação, evolução da doença) também mudam os exames. "
+                       "Não indica que o medicamento causou a variação.")
+
+    st.markdown("#### 📚 Literatura e síntese cruzada")
+    st.caption("Busca artigos sobre cada parâmetro alterado, sobre o padrão combinado dos dois mais alterados e sobre cada medicamento "
+               "escolhido. A IA só relaciona o que esses artigos sustentam. O nome do paciente não é enviado.")
+    assinatura = json.dumps({"p": paciente, "e": especie, "sel": [(x["parametro"], x["ultimo_valor"], x["data_ultimo"].isoformat()) for x in sel],
+                             "m": [(m["medicamento"], m["dose"], m["_ini"].isoformat()) for m in meds_sel]}, sort_keys=True, default=str)
+    chave = "lit_cruz_" + hashlib.sha1(assinatura.encode("utf-8")).hexdigest()[:16]
+    if st.button("🔎 Pesquisar literatura e cruzar", type="primary", use_container_width=True, key="lit_cruz_buscar"):
+        try:
+            with st.spinner("Consultando artigos científicos (pode levar alguns segundos)..."):
+                artigos, erros = buscar_literatura_cruzada(sel, meds_sel, especie)
+            st.session_state[chave + "_artigos"], st.session_state[chave + "_erros"] = artigos, erros
+            st.session_state.pop(chave + "_analise", None)
+            if not artigos:
+                st.warning("A pesquisa não retornou artigos para esta combinação. Tente menos parâmetros ou use o PubMed diretamente.")
+            elif (tem_gemini or tem_groq) and any(a.get("resumo") for a in artigos):
+                with st.spinner("Cruzando parâmetros e medicamentos com o que a literatura descreve..."):
+                    st.session_state[chave + "_analise"] = gerar_sintese_cruzada_literatura(
+                        "gato" if especie == "gato" else "cão", sel, meds_sel, cruz, artigos)
+            elif not (tem_gemini or tem_groq):
+                st.info("Os artigos foram recuperados. Configure GEMINI_API_KEY ou GROQ_API_KEY para gerar a síntese assistida por IA.")
+            else:
+                st.warning("Os artigos recuperados não trazem resumos. Para evitar inferências só a partir de títulos, não foi gerada a síntese.")
+        except Exception as e:
+            st.error(f"Não foi possível concluir a pesquisa: {str(e)[:500]}")
+
+    artigos_salvos = st.session_state.get(chave + "_artigos", [])
+    if artigos_salvos:
+        for e_ in st.session_state.get(chave + "_erros", []):
+            st.caption(f"⚠️ Consulta sem resultado: {e_}")
+        analise = st.session_state.get(chave + "_analise")
+        if analise:
+            st.markdown("---")
+            st.markdown("#### 🧭 Síntese assistida por IA (todos os parâmetros e medicamentos)")
+            mostrar_sintese_cruzada(analise, artigos_salvos)
+        else:
+            st.caption("Literatura recuperada. A síntese será exibida quando houver uma chave de IA configurada.")
+        st.markdown("#### 📚 Publicações encontradas")
+        for i, art in enumerate(artigos_salvos, start=1):
+            with st.expander(f"[{i}] {art.get('titulo', 'Artigo sem título')} ({art.get('ano') or 's.d.'})"):
+                st.caption("Encontrado em: " + str(art.get("_consulta", "")))
+                meta = " · ".join(x for x in [art.get("autores", ""), art.get("revista", ""), art.get("ano", "")] if x)
+                if meta:
+                    st.caption(meta)
+                st.write(art.get("resumo") or "O registro recuperado não disponibiliza resumo.")
+                st.markdown(f"[Abrir publicação]({art['url']})")
+
+    q_pubmed = urllib.parse.quote(termos_busca_veterinaria(sel[0]["parametro"], sel[0]["situacao"], especie))
+    st.markdown(f"[Abrir a busca do parâmetro mais alterado no PubMed](https://pubmed.ncbi.nlm.nih.gov/?term={q_pubmed})")
+
+
+# ==========================================
 # PROMPTS (um único pedido à IA por documento / rótulo)
 # ==========================================
 PROMPT_EXTRACAO_EXAME = """Você é um assistente veterinário. Leia o documento médico veterinário descrito abaixo.
@@ -2465,8 +2884,9 @@ def analisar_historico_debug(df_banco, df_cache=None, especie="cao", limite_linh
             grupos_dup.setdefault((pac, dt, tuple(ids)), []).append(nome)
     for (pac, dt, ids), nomes in list(grupos_dup.items())[:6]:
         rel["alertas"].append(f"{pac}, {formatar_data_br(dt)}: {', '.join(sorted(nomes))} aparecem nos registros "
-                              f"{', '.join(ids)} (mesma data). O gráfico usa só o último salvo; se for o mesmo documento "
-                              "salvo mais de uma vez, apague os repetidos em Histórico.")
+                              f"{', '.join(ids)} (mesma data). Valores idênticos já são unidos nos gráficos, mas valores diferentes "
+                              "aparecem como medições separadas; se for o mesmo documento salvo mais de uma vez, "
+                              "use 'Verificar registos duplicados' em Histórico.")
     if len(grupos_dup) > 6:
         rel["alertas"].append(f"... e mais {len(grupos_dup) - 6} grupo(s) de medições repetidas na mesma data.")
 
@@ -2825,7 +3245,7 @@ with tab1:
                     st.dataframe(pd.DataFrame(pend["dups"]), hide_index=True, use_container_width=True)
                     cd1, cd2 = st.columns(2)
                     if cd1.button("💾 Salvar mesmo assim", key="dup_salvar", type="primary", use_container_width=True):
-                        if salvar_registro(**pend["payload"]):
+                        if salvar_registro(**pend["payload"], forcar=True):
                             st.session_state.pop("pendente_salvar", None)
                             st.session_state.dados_ia = None
                             st.toast("Registo guardado com sucesso!", icon="🎉")
@@ -3063,6 +3483,7 @@ with tab1:
                         payload = dict(paciente=nome_paciente, data=str(data_final), medico=medico_final,
                                        tipo_documento=tipo_final, resumo=resumo_final, parametros=parametros_finais,
                                        itens=itens_finais)
+                        _buscar_historico.clear()               # compara com o banco de agora, não com o cache de 5 min
                         dups = buscar_duplicados(carregar_historico(), nome_paciente, str(data_final), tipo_final,
                                                  parametros_finais, resumo_final, medico=medico_final)
                         if dups:                                # não grava ainda: o utilizador decide acima do formulário
@@ -3206,6 +3627,38 @@ with tab2:
                     )
 
             st.markdown("---")
+
+            _grupos_dup = grupos_duplicados(df, paciente_sel)
+            _n_rep = sum(len(g) - 1 for g in _grupos_dup)
+            with st.expander(f"🧹 Verificar registos duplicados ({_n_rep} repetido(s) em {len(_grupos_dup)} grupo(s))"
+                             if _grupos_dup else "🧹 Verificar registos duplicados (nenhum encontrado)"):
+                if not _grupos_dup:
+                    st.success("Nenhum registo repetido para este paciente.")
+                else:
+                    st.caption("Cada grupo reúne registos com a mesma data e valores praticamente iguais. "
+                               "A primeira linha é a cópia mais completa e fica; as demais são as repetidas. "
+                               "Baixe o 🛡️ Backup (JSON) antes de apagar.")
+                    _ok_dup = st.checkbox("Confirmo que quero apagar os registos marcados como repetidos",
+                                          key=f"chk_dup_{paciente_sel}")
+                    for _n_g, _g in enumerate(_grupos_dup, start=1):
+                        st.markdown(f"**Grupo {_n_g}** · {formatar_data_br(_g[0].get('data'))}")
+                        _linhas = [{"Ação": "✅ manter" if _k == 0 else "🗑️ apagar", "ID": _r.get("id"),
+                                    "Tipo": _s(_r.get("tipo_documento")), "Clínica/Médico": _s(_r.get("medico")),
+                                    "Valores": len(_assinatura_valores(_r.get("parametros"))),
+                                    "Salvo em": _s(_r.get("created_at"))[:16].replace("T", " ")}
+                                   for _k, _r in enumerate(_g)]
+                        st.dataframe(pd.DataFrame(_linhas), hide_index=True, use_container_width=True)
+                        _nomes_g = {n for _r in _g for n in normalizar_parametros(_r.get("parametros"))}
+                        if _nomes_g and _nomes_g <= set(_PARAMS_ACOMPANHAMENTO):
+                            st.caption("⚠️ Só aferições (peso, pressão...): podem ser medições legítimas repetidas no mesmo dia. "
+                                       "Confira antes de apagar.")
+                        if st.button(f"🗑️ Apagar {len(_g) - 1} repetido(s) do grupo {_n_g}", key=f"btn_dup_{paciente_sel}_{_g[0].get('id')}"):
+                            if _ok_dup:
+                                _apagados = sum(1 for _r in _g[1:] if excluir_registro(_r.get("id")))
+                                st.toast(f"{_apagados} registo(s) repetido(s) apagado(s).", icon="🧹")
+                                st.rerun()
+                            else:
+                                st.warning("Marque 'Confirmo' antes de apagar.")
 
             if df_filtrado.empty:
                 st.warning("Nenhum registo encontrado com essa palavra.")
@@ -3416,31 +3869,42 @@ with tab4:
                 st.markdown("#### 🩺 Situação atual")
                 st.dataframe(resumo_df.drop(columns=["status"]), hide_index=True, use_container_width=True)
 
-                if grupo_sel in ("Todos", "Acompanhamento"):
-                    nomes_pressao = [n for n in _PARAMS_ACOMPANHAMENTO
-                                     if n.startswith("Pressão") and (df_ex_completo["parametro"] == n).any()]
-                    blocos = [("⚖️ Peso", ["Peso"], "kg"), ("🩺 Pressão arterial", nomes_pressao, "mmHg"),
-                              ("🌡️ Temperatura", ["Temperatura"], "°C"), ("❤️ Frequência cardíaca", ["Frequência Cardíaca"], "bpm"),
-                              ("🫁 Frequência respiratória", ["Frequência Respiratória"], "mpm")]
-                    blocos = [b for b in blocos if any((df_ex_completo["parametro"] == n).any() for n in b[1])]
-                    if blocos:
-                        st.markdown("#### 💓 Acompanhamento")
-                        for titulo_b, nomes_b, unid_b in blocos:
-                            st.markdown(f"**{titulo_b} ({unid_b})**")
-                            st.plotly_chart(construir_fig_serie(df_ex_completo, nomes_b, unid_b), use_container_width=True)
+                st.markdown("#### 📈 Gráficos: escolha o que quer ver")
+                st.caption("Nada é desenhado até você escolher. Assim a página fica leve no celular e os botões ficam ao alcance.")
+                nomes_pressao = nomes_pressao_presentes(df_ex)
+                OPC_PRESSAO = "🩺 Pressão arterial (tabela por dia)"
+                opcoes_graf = ([OPC_PRESSAO] if nomes_pressao else []) + sorted(
+                    p_ for p_ in df_ex["parametro"].unique() if p_ not in nomes_pressao)
+                escolha_graf = st.selectbox("Parâmetro", opcoes_graf, index=None, placeholder="Escolha um parâmetro para exibir",
+                                            key=f"dash_graf_{paciente_dash_sel}")
+                if escolha_graf == OPC_PRESSAO:
+                    st.dataframe(tabela_medidas_diarias(df_ex, nomes_pressao), hide_index=True, use_container_width=True,
+                                 column_config={"Média": st.column_config.NumberColumn(format="%.1f"),
+                                                "Mediana": st.column_config.NumberColumn(format="%.1f")})
+                    st.caption("Cada linha resume um dia: média e mediana de todas as aferições (mmHg). "
+                               "A coluna “Valores do dia” mostra cada aferição, na ordem em que foi salva.")
+                    if st.checkbox("Mostrar também como gráfico", key=f"dash_graf_pa_{paciente_dash_sel}"):
+                        st.plotly_chart(construir_fig_serie(df_ex, nomes_pressao, "mmHg"), use_container_width=True)
+                elif escolha_graf:
+                    g_graf = df_ex[df_ex["parametro"] == escolha_graf]
+                    unid_graf = str(g_graf["unidade"].iloc[-1] or "")
+                    st.plotly_chart(construir_fig_serie(df_ex, [escolha_graf], unid_graf), use_container_width=True)
+                    with st.expander("📅 Medições por dia (média e mediana)"):
+                        st.dataframe(tabela_medidas_diarias(df_ex, [escolha_graf]), hide_index=True, use_container_width=True)
 
-                st.markdown("#### 📈 Evolução de todos os exames")
-                modo_txt = st.radio(
-                    "Escala do gráfico",
-                    ["Faixa de referência (0 = mínimo, 1 = máximo)", "Variação % desde a 1ª medição"],
-                    horizontal=True, key=f"dash_escala_{paciente_dash_sel}",
-                )
-                modo_ref = modo_txt.startswith("Faixa")
+                st.markdown("#### 🔀 Comparar vários exames na mesma escala")
                 todos_params = sorted(df_ex["parametro"].unique())
-                padrao_sel = [p for p in todos_params if (df_ex["parametro"] == p).sum() >= 2] or todos_params
-                selecionados = st.multiselect("Parâmetros no gráfico", todos_params, default=padrao_sel,
-                                              key=f"dash_multi_{paciente_dash_sel}")
+                chave_sel_multi = f"dash_multi_{paciente_dash_sel}"
+                _limpar_multiselect(chave_sel_multi, todos_params)
+                selecionados = st.multiselect("Parâmetros no gráfico", todos_params, key=chave_sel_multi,
+                                              placeholder="Escolha dois ou mais parâmetros para comparar")
                 if selecionados:
+                    modo_txt = st.radio(
+                        "Escala do gráfico",
+                        ["Faixa de referência (0 = mínimo, 1 = máximo)", "Variação % desde a 1ª medição"],
+                        horizontal=True, key=f"dash_escala_{paciente_dash_sel}",
+                    )
+                    modo_ref = modo_txt.startswith("Faixa")
                     fig_geral, ignorados = construir_fig_evolucao(df_ex, selecionados, modo_ref)
                     if len(ignorados) == len(selecionados):
                         st.info("Nenhum dos parâmetros escolhidos tem faixa de referência. Use a escala de variação %.")
@@ -3450,8 +3914,6 @@ with tab4:
                         st.caption("⚠️ Sem faixa de referência, por isso não cabem nesta escala: " + ", ".join(ignorados) +
                                    ". Troque a escala para **Variação %** para vê-los aqui, ou veja cada um na aba "
                                    "**🧩 Gráfico de cada exame**.")
-                else:
-                    st.info("Selecione ao menos um parâmetro.")
 
             # ---------- TENDÊNCIAS ----------
             with aba_tend:
@@ -3492,7 +3954,9 @@ with tab4:
                 todos_tl = sorted(df_ex["parametro"].unique())
                 padrao_tl = [p for p in tend["parametro"] if int(tend.loc[tend["parametro"] == p, "n"].iloc[0]) >= 2][:4] or list(tend["parametro"])[:3]
                 chave_tl = f"{paciente_dash_sel}_{grupo_sel}_{periodo_sel}"
-                sel_tl = st.multiselect("Parâmetros (até 6)", todos_tl, default=padrao_tl, key=f"tl_params_{chave_tl}")
+                _limpar_multiselect(f"tl_params_{chave_tl}", todos_tl)
+                sel_tl = st.multiselect("Parâmetros (até 6)", todos_tl, key=f"tl_params_{chave_tl}",
+                                        placeholder="Escolha até 6 parâmetros")
                 o1, o2, o3 = st.columns(3)
                 tl_tend = o1.checkbox("Linha de tendência", key=f"tl_tend_{chave_tl}")
                 tl_trat = o2.checkbox("Mostrar tratamentos", value=True, key=f"tl_trat_{chave_tl}")
@@ -3561,10 +4025,19 @@ with tab4:
 
             # ---------- MINI-GRÁFICOS ----------
             with aba_mini:
-                st.caption("Um gráfico por parâmetro. A faixa verde é a referência saudável.")
-                if grupo_sel == "Todos" and df_ex["parametro"].nunique() > 12:
-                    st.info("Há muitos parâmetros. Escolha um **grupo** acima (Hemograma, Urina...) para ver menos gráficos por vez.")
-                st.plotly_chart(construir_fig_mini(df_ex), use_container_width=True)
+                st.caption("Um gráfico por parâmetro, só dos que você escolher. A faixa verde é a referência saudável.")
+                params_mini = sorted(df_ex["parametro"].unique())
+                chave_mini = f"mini_params_{paciente_dash_sel}_{grupo_sel}_{periodo_sel}"
+                _limpar_multiselect(chave_mini, params_mini)
+                sel_mini = st.multiselect("Parâmetros", params_mini, key=chave_mini, placeholder="Escolha um ou mais parâmetros")
+                todos_mini = st.checkbox(f"Mostrar todos os {len(params_mini)} parâmetros do filtro atual",
+                                         key=f"mini_todos_{chave_mini}")
+                if todos_mini and len(params_mini) > 12:
+                    st.info("Há muitos parâmetros. Escolher um **grupo** acima (Hemograma, Urina...) deixa a página mais leve.")
+                sel_mini = params_mini if todos_mini else sel_mini
+                if sel_mini:
+                    st.plotly_chart(construir_fig_mini(df_ex[df_ex["parametro"].isin(sel_mini)], colunas=min(2, len(sel_mini))),
+                                    use_container_width=True)
 
             # ---------- EXPLORADOR DE PARÂMETROS ----------
             with aba_expl:
@@ -3603,195 +4076,199 @@ with tab4:
                             st.session_state[sel_key] = p_cat
                     if st.session_state.get(sel_key) not in opcoes_exp:
                         st.session_state.pop(sel_key, None)
-                    param_sel = st.selectbox("📌 Parâmetro em análise", opcoes_exp, key=sel_key)
+                    param_sel = st.selectbox("📌 Parâmetro em análise", opcoes_exp, index=None,
+                                             placeholder="Escolha um parâmetro para ver o gráfico", key=sel_key)
+                    if param_sel is None:
+                        st.info("Escolha um parâmetro na lista (ou clique numa linha do catálogo) para ver o gráfico e a análise.")
+                    else:
+                        g = df_ex[df_ex["parametro"] == param_sel].sort_values("data").reset_index(drop=True)
+                        unid = str(g["unidade"].iloc[-1] or "")
+                        origem = g["origem_ref"].iloc[-1]
+                        ref_min0 = 0.0 if pd.isna(g["ref_min"].iloc[-1]) else float(g["ref_min"].iloc[-1])
+                        ref_max0 = 0.0 if pd.isna(g["ref_max"].iloc[-1]) else float(g["ref_max"].iloc[-1])
+                        ia_key = f"ia_ref_{paciente_dash_sel}_{param_sel}"
+                        if origem == "—" and ia_key in st.session_state:
+                            ref_min0, ref_max0 = st.session_state[ia_key]["min"], st.session_state[ia_key]["max"]
+                            unid = unid or st.session_state[ia_key].get("unid", "")
+                            origem = "IA"
 
-                    g = df_ex[df_ex["parametro"] == param_sel].sort_values("data").reset_index(drop=True)
-                    unid = str(g["unidade"].iloc[-1] or "")
-                    origem = g["origem_ref"].iloc[-1]
-                    ref_min0 = 0.0 if pd.isna(g["ref_min"].iloc[-1]) else float(g["ref_min"].iloc[-1])
-                    ref_max0 = 0.0 if pd.isna(g["ref_max"].iloc[-1]) else float(g["ref_max"].iloc[-1])
-                    ia_key = f"ia_ref_{paciente_dash_sel}_{param_sel}"
-                    if origem == "—" and ia_key in st.session_state:
-                        ref_min0, ref_max0 = st.session_state[ia_key]["min"], st.session_state[ia_key]["max"]
-                        unid = unid or st.session_state[ia_key].get("unid", "")
-                        origem = "IA"
-
-                    with st.expander("⚙️ Faixa de referência: ajustar e guardar para este paciente"):
-                        st.caption(ROTULO_ORIGEM.get(origem, "") + (
-                            " — a do seu laboratório pode ser diferente." if origem == "padrão" else
-                            " — confirme com o veterinário." if origem == "IA" else
-                            " — preencha abaixo (ex.: peso ideal indicado pelo veterinário)." if origem == "—" else "."))
-                        col_ref1, col_ref2 = st.columns(2)
-                        with col_ref1:
-                            ref_min = st.number_input("Mínimo saudável", value=ref_min0, step=0.1,
-                                                      key=f"rmin_{paciente_dash_sel}_{param_sel}_{origem}")
-                        with col_ref2:
-                            ref_max = st.number_input("Máximo saudável", value=ref_max0, step=0.1,
-                                                      key=f"rmax_{paciente_dash_sel}_{param_sel}_{origem}")
-                        cb1, cb2, cb3 = st.columns(3)
-                        if cb1.button("💾 Guardar faixa", key=f"btn_salvar_faixa_{chave_exp}_{param_sel}",
-                                      disabled=not ref_valida(ref_min, ref_max), use_container_width=True,
-                                      help="Fica salva no histórico e vale para todas as análises deste paciente."):
-                            if salvar_registro(paciente_dash_sel, str(hoje_dash), "—", TIPO_FAIXA,
-                                               f"Faixa de referência de {param_sel}: {ref_min:g}–{ref_max:g} {unid}".strip(),
-                                               {param_sel: {"valor": None, "unidade": unid, "ref_min": ref_min, "ref_max": ref_max}}):
-                                st.toast("Faixa guardada!", icon="✅")
-                                st.rerun()
-                        if origem == "personalizada" and cb2.button("🗑️ Remover faixa", key=f"btn_rem_faixa_{chave_exp}_{param_sel}",
-                                                                    use_container_width=True):
-                            if salvar_registro(paciente_dash_sel, str(hoje_dash), "—", TIPO_FAIXA,
-                                               f"Faixa personalizada de {param_sel} removida",
-                                               {param_sel: {"valor": None, "unidade": unid, "ref_min": None, "ref_max": None}}):
-                                st.rerun()
-                        if origem == "—" and (tem_gemini or tem_groq):
-                            if cb3.button("🤖 Sugerir (IA)", key=f"btn_ref_ia_{paciente_dash_sel}_{param_sel}", use_container_width=True):
-                                prompt_ref = (
-                                    f"Forneça a faixa de referência saudável padrão na medicina veterinária ({nome_especie}) "
-                                    f"para o exame '{param_sel}'. Retorne APENAS um JSON no formato exato: "
-                                    '{"min": 10.5, "max": 25.0, "unid": "mg/dL"}'
-                                )
-                                try:
-                                    resp_ref = executar_ia_com_fallback(prompt_ref, json_mode=True)
-                                    st.session_state[ia_key] = {
-                                        "min": float(para_numero(resp_ref.get("min")) or 0.0),
-                                        "max": float(para_numero(resp_ref.get("max")) or 0.0),
-                                        "unid": str(resp_ref.get("unid", "")),
-                                    }
+                        with st.expander("⚙️ Faixa de referência: ajustar e guardar para este paciente"):
+                            st.caption(ROTULO_ORIGEM.get(origem, "") + (
+                                " — a do seu laboratório pode ser diferente." if origem == "padrão" else
+                                " — confirme com o veterinário." if origem == "IA" else
+                                " — preencha abaixo (ex.: peso ideal indicado pelo veterinário)." if origem == "—" else "."))
+                            col_ref1, col_ref2 = st.columns(2)
+                            with col_ref1:
+                                ref_min = st.number_input("Mínimo saudável", value=ref_min0, step=0.1,
+                                                          key=f"rmin_{paciente_dash_sel}_{param_sel}_{origem}")
+                            with col_ref2:
+                                ref_max = st.number_input("Máximo saudável", value=ref_max0, step=0.1,
+                                                          key=f"rmax_{paciente_dash_sel}_{param_sel}_{origem}")
+                            cb1, cb2, cb3 = st.columns(3)
+                            if cb1.button("💾 Guardar faixa", key=f"btn_salvar_faixa_{chave_exp}_{param_sel}",
+                                          disabled=not ref_valida(ref_min, ref_max), use_container_width=True,
+                                          help="Fica salva no histórico e vale para todas as análises deste paciente."):
+                                if salvar_registro(paciente_dash_sel, str(hoje_dash), "—", TIPO_FAIXA,
+                                                   f"Faixa de referência de {param_sel}: {ref_min:g}–{ref_max:g} {unid}".strip(),
+                                                   {param_sel: {"valor": None, "unidade": unid, "ref_min": ref_min, "ref_max": ref_max}}):
+                                    st.toast("Faixa guardada!", icon="✅")
                                     st.rerun()
-                                except Exception as e:
-                                    st.error(f"Não foi possível obter a faixa: {e}")
-
-                    tem_faixa = ref_valida(ref_min, ref_max)
-                    est = estatisticas_parametro(g, ref_min, ref_max)
-                    valor_atual = float(g["valor"].iloc[-1])
-                    valor_anterior = float(g["valor"].iloc[-2]) if len(g) > 1 else None
-                    sufixo = f" {unid}" if unid.strip() else ""
-                    situacao = classificar_valor(valor_atual, ref_min, ref_max)
-                    linha_t = tend[tend["parametro"] == param_sel]
-
-                    st.markdown(f"### {param_sel}")
-                    st.caption(f"{g['grupo'].iloc[-1]} · {est['n']} medição(ões) · de {est['primeira'].strftime(FORMATO_DATA_BR)} "
-                               f"a {est['ultima'].strftime(FORMATO_DATA_BR)}" +
-                               (f" · faixa {ref_min:g}–{ref_max:g}{sufixo} ({ROTULO_ORIGEM.get(origem, origem)})" if tem_faixa
-                                else " · sem faixa de referência (defina acima para comparar)"))
-                    q1, q2, q3, q4 = st.columns(4)
-                    q1.metric(f"Último ({est['ultima'].strftime('%d/%m/%y')})", f"{valor_atual:g}{sufixo}",
-                              delta=f"{valor_atual - valor_anterior:+.2f} vs anterior" if valor_anterior is not None else None)
-                    q2.metric("Situação", ROTULO_STATUS[situacao].split(" ", 1)[1] if situacao != "sem_ref" else "Sem faixa")
-                    q3.metric("Variação total", f"{est['var_pct']:+.1f}%" if est["var_pct"] is not None and est["n"] > 1 else "—")
-                    q4.metric("Evolução", ROTULO_EVOLUCAO[linha_t.iloc[0]["evolucao"]].split(" ", 1)[1] if not linha_t.empty else "—")
-
-                    e1, e2, e3 = st.columns(3)
-                    opt_tend = e1.checkbox("Linha de tendência", key=f"exp_tend_{chave_exp}")
-                    opt_mm = e2.checkbox("Média móvel (3)", key=f"exp_mm_{chave_exp}")
-                    opt_rot = e3.checkbox("Valores nos pontos", value=len(g) <= 12, key=f"exp_rot_{chave_exp}")
-                    e4, e5 = st.columns(2)
-                    opt_trat = e4.checkbox("Marcar início de tratamentos", value=True, key=f"exp_trat_{chave_exp}")
-                    opt_even = e5.checkbox("Marcar consultas e receitas", key=f"exp_even_{chave_exp}")
-                    lo_e, hi_e = g["data"].min() - pd.Timedelta(days=45), g["data"].max() + pd.Timedelta(days=45)
-                    marcas_e = []
-                    if opt_trat and not trat_dash.empty:
-                        marcas_e = [(t_["inicio"], "💊 " + t_["medicamento"][:18]) for _, t_ in trat_dash.iterrows()
-                                    if lo_e <= pd.Timestamp(t_["inicio"]) <= hi_e]
-                    eventos_e = []
-                    if opt_even:
-                        for _, rr in df_pac_dash.iterrows():
-                            tp, dt_ev = str(rr.get("tipo_documento", "")), parse_data(rr.get("data"))
-                            if dt_ev and lo_e <= pd.Timestamp(dt_ev) <= hi_e:
-                                if re.search(r"receita", tp, re.I):
-                                    eventos_e.append((dt_ev, "💊"))
-                                elif re.search(r"consulta", tp, re.I):
-                                    eventos_e.append((dt_ev, "🩺"))
-                    st.plotly_chart(construir_fig_parametro(g, unid, ref_min, ref_max, opt_tend, opt_mm, opt_rot, marcas_e, eventos_e),
-                                    use_container_width=True, config=CONFIG_PLOTLY)
-                    st.caption("Use os botões 1m/3m/6m/1a/tudo, arraste o mini-mapa embaixo ou dê zoom com a roda do mouse. "
-                               "Passe o cursor num ponto para ver a data, o Δ e o documento de origem.")
-
-                    tab_med, tab_est, tab_sit, tab_ia = st.tabs(["📅 Medições por data", "📊 Estatísticas", "🎯 Situação atual", "🧠 Ajuda da IA"])
-
-                    with tab_med:
-                        dif_dias = g["data"].diff().dt.days
-                        dfm = pd.DataFrame({
-                            "Data": g["data"].dt.strftime(FORMATO_DATA_BR),
-                            "Valor": [f"{v:g}{sufixo}" for v in g["valor"]],
-                            "Situação": [ROTULO_STATUS[classificar_valor(v, ref_min, ref_max)] for v in g["valor"]],
-                            "Δ vs anterior": [f"{d:+g}" if pd.notna(d) else "—" for d in g["valor"].diff()],
-                            "Δ %": [f"{(v / a - 1) * 100:+.1f}%" if pd.notna(a) and a else "—"
-                                    for v, a in zip(g["valor"], g["valor"].shift())],
-                            "Dias desde a anterior": [f"{int(d)}" if pd.notna(d) else "—" for d in dif_dias],
-                            "Documento de origem": g["documento"],
-                        }).iloc[::-1]
-                        st.dataframe(dfm, hide_index=True, use_container_width=True)
-                        st.download_button("📥 Baixar este parâmetro (CSV)", data=dfm.to_csv(sep=";", index=False).encode("utf-8-sig"),
-                                           file_name=f"{param_sel}_{paciente_dash_sel}.csv".replace(" ", "_"), mime="text/csv",
-                                           use_container_width=True)
-
-                    with tab_est:
-                        def _fmt(x, f="{:.2f}"):
-                            return f.format(x) if x is not None and not pd.isna(x) else "—"
-                        st.dataframe(pd.DataFrame([
-                            ("Medições", str(est["n"])),
-                            ("Período", f"{est['primeira'].strftime(FORMATO_DATA_BR)} → {est['ultima'].strftime(FORMATO_DATA_BR)}"),
-                            ("Mínimo", f"{est['min'][0]:g}{sufixo} em {est['min'][1].strftime(FORMATO_DATA_BR)}"),
-                            ("Máximo", f"{est['max'][0]:g}{sufixo} em {est['max'][1].strftime(FORMATO_DATA_BR)}"),
-                            ("Média", _fmt(est["media"]) + sufixo), ("Mediana", _fmt(est["mediana"]) + sufixo),
-                            ("Desvio padrão", _fmt(est["desvio"])),
-                            ("Coeficiente de variação", _fmt(est["cv"], "{:.1f}%")),
-                            ("Intervalo médio entre medições", _fmt(est["intervalo_medio"], "{:.0f} dias")),
-                            ("Maior intervalo sem medir", _fmt(est["maior_intervalo"], "{:.0f} dias")),
-                            ("Medições dentro da faixa", _fmt(est["pct_dentro"], "{:.0f}%")),
-                            ("Variação total", f"{est['var_total']:+g}{sufixo}" + (f" ({est['var_pct']:+.1f}%)" if est["var_pct"] is not None else "")),
-                        ], columns=["Indicador", "Valor"]), hide_index=True, use_container_width=True)
-
-                    with tab_sit:
-                        col_info, col_gauge = st.columns([1.2, 1], gap="medium")
-                        with col_info:
-                            if situacao == "sem_ref":
-                                st.info("ℹ️ Defina a faixa de referência acima para ver a análise automática.")
-                            elif situacao == "abaixo":
-                                st.error(f"**Atenção:** valor abaixo do normal (mín.: {ref_min:g}) ⬇️")
-                            elif situacao == "acima":
-                                st.error(f"**Atenção:** valor acima do normal (máx.: {ref_max:g}) ⬆️")
-                            else:
-                                st.success("**Excelente:** valor dentro dos parâmetros saudáveis! ✅")
-                        with col_gauge:
-                            if tem_faixa:
-                                limite_max_grafico = max(ref_max * 1.3, valor_atual * 1.2)
-                                passos = [{'range': [0, ref_min], 'color': "#ffb7a1"}, {'range': [ref_min, ref_max], 'color': "#a1ffb7"},
-                                          {'range': [ref_max, limite_max_grafico], 'color': "#ff9494"}]
-                            else:
-                                limite_max_grafico = valor_atual * 1.5 if valor_atual > 0 else 1
-                                passos = []
-                            fig_gauge = go.Figure(go.Indicator(
-                                mode="gauge+number", value=valor_atual, number={'suffix': sufixo, 'font': {'size': 26}},
-                                gauge={'axis': {'range': [0, limite_max_grafico], 'tickwidth': 1}, 'bar': {'color': "rgba(0,0,0,0)"},
-                                       'steps': passos, 'threshold': {'line': {'color': "#1f77b4", 'width': 6}, 'thickness': 0.8, 'value': valor_atual}}))
-                            fig_gauge.update_layout(margin=dict(l=15, r=15, t=15, b=15), height=200)
-                            st.plotly_chart(fig_gauge, use_container_width=True)
-
-                    with tab_ia:
-                        st.markdown(f"**O que significa o parâmetro '{param_sel}'?**")
-                        st.caption("Esta é uma explicação geral gerada por IA. Para hipóteses vinculadas a artigos científicos, use a aba independente **🧬 Possíveis causas**.")
-                        expl_key = f"expl_{param_sel}"
-                        if expl_key not in st.session_state:
-                            if st.button("Gerar Explicação Médica (usa IA)", use_container_width=True, key=f"btn_expl_{param_sel}"):
-                                with st.spinner("A gerar explicação geral..."):
-                                    prompt_explica = (
-                                        f"O utilizador está a ver o parâmetro sanguíneo/exame '{param_sel}' num dashboard veterinário. "
-                                        "Explique de forma muito resumida (máximo 3 parágrafos curtos) o que é este parâmetro, "
-                                        "qual a sua função no organismo do animal, e o que pode significar se estiver demasiado alto ou demasiado baixo."
+                            if origem == "personalizada" and cb2.button("🗑️ Remover faixa", key=f"btn_rem_faixa_{chave_exp}_{param_sel}",
+                                                                        use_container_width=True):
+                                if salvar_registro(paciente_dash_sel, str(hoje_dash), "—", TIPO_FAIXA,
+                                                   f"Faixa personalizada de {param_sel} removida",
+                                                   {param_sel: {"valor": None, "unidade": unid, "ref_min": None, "ref_max": None}}):
+                                    st.rerun()
+                            if origem == "—" and (tem_gemini or tem_groq):
+                                if cb3.button("🤖 Sugerir (IA)", key=f"btn_ref_ia_{paciente_dash_sel}_{param_sel}", use_container_width=True):
+                                    prompt_ref = (
+                                        f"Forneça a faixa de referência saudável padrão na medicina veterinária ({nome_especie}) "
+                                        f"para o exame '{param_sel}'. Retorne APENAS um JSON no formato exato: "
+                                        '{"min": 10.5, "max": 25.0, "unid": "mg/dL"}'
                                     )
                                     try:
-                                        st.session_state[expl_key] = executar_ia_com_fallback(prompt_explica, json_mode=False)
+                                        resp_ref = executar_ia_com_fallback(prompt_ref, json_mode=True)
+                                        st.session_state[ia_key] = {
+                                            "min": float(para_numero(resp_ref.get("min")) or 0.0),
+                                            "max": float(para_numero(resp_ref.get("max")) or 0.0),
+                                            "unid": str(resp_ref.get("unid", "")),
+                                        }
                                         st.rerun()
                                     except Exception as e:
-                                        st.error(f"Erro ao gerar explicação: {e}")
-                        else:
-                            st.info(st.session_state[expl_key])
+                                        st.error(f"Não foi possível obter a faixa: {e}")
+
+                        tem_faixa = ref_valida(ref_min, ref_max)
+                        est = estatisticas_parametro(g, ref_min, ref_max)
+                        valor_atual = float(g["valor"].iloc[-1])
+                        valor_anterior = float(g["valor"].iloc[-2]) if len(g) > 1 else None
+                        sufixo = f" {unid}" if unid.strip() else ""
+                        situacao = classificar_valor(valor_atual, ref_min, ref_max)
+                        linha_t = tend[tend["parametro"] == param_sel]
+
+                        st.markdown(f"### {param_sel}")
+                        st.caption(f"{g['grupo'].iloc[-1]} · {est['n']} medição(ões) · de {est['primeira'].strftime(FORMATO_DATA_BR)} "
+                                   f"a {est['ultima'].strftime(FORMATO_DATA_BR)}" +
+                                   (f" · faixa {ref_min:g}–{ref_max:g}{sufixo} ({ROTULO_ORIGEM.get(origem, origem)})" if tem_faixa
+                                    else " · sem faixa de referência (defina acima para comparar)"))
+                        q1, q2, q3, q4 = st.columns(4)
+                        q1.metric(f"Último ({est['ultima'].strftime('%d/%m/%y')})", f"{valor_atual:g}{sufixo}",
+                                  delta=f"{valor_atual - valor_anterior:+.2f} vs anterior" if valor_anterior is not None else None)
+                        q2.metric("Situação", ROTULO_STATUS[situacao].split(" ", 1)[1] if situacao != "sem_ref" else "Sem faixa")
+                        q3.metric("Variação total", f"{est['var_pct']:+.1f}%" if est["var_pct"] is not None and est["n"] > 1 else "—")
+                        q4.metric("Evolução", ROTULO_EVOLUCAO[linha_t.iloc[0]["evolucao"]].split(" ", 1)[1] if not linha_t.empty else "—")
+
+                        e1, e2, e3 = st.columns(3)
+                        opt_tend = e1.checkbox("Linha de tendência", key=f"exp_tend_{chave_exp}")
+                        opt_mm = e2.checkbox("Média móvel (3)", key=f"exp_mm_{chave_exp}")
+                        opt_rot = e3.checkbox("Valores nos pontos", value=len(g) <= 12, key=f"exp_rot_{chave_exp}")
+                        e4, e5 = st.columns(2)
+                        opt_trat = e4.checkbox("Marcar início de tratamentos", value=True, key=f"exp_trat_{chave_exp}")
+                        opt_even = e5.checkbox("Marcar consultas e receitas", key=f"exp_even_{chave_exp}")
+                        lo_e, hi_e = g["data"].min() - pd.Timedelta(days=45), g["data"].max() + pd.Timedelta(days=45)
+                        marcas_e = []
+                        if opt_trat and not trat_dash.empty:
+                            marcas_e = [(t_["inicio"], "💊 " + t_["medicamento"][:18]) for _, t_ in trat_dash.iterrows()
+                                        if lo_e <= pd.Timestamp(t_["inicio"]) <= hi_e]
+                        eventos_e = []
+                        if opt_even:
+                            for _, rr in df_pac_dash.iterrows():
+                                tp, dt_ev = str(rr.get("tipo_documento", "")), parse_data(rr.get("data"))
+                                if dt_ev and lo_e <= pd.Timestamp(dt_ev) <= hi_e:
+                                    if re.search(r"receita", tp, re.I):
+                                        eventos_e.append((dt_ev, "💊"))
+                                    elif re.search(r"consulta", tp, re.I):
+                                        eventos_e.append((dt_ev, "🩺"))
+                        st.plotly_chart(construir_fig_parametro(g, unid, ref_min, ref_max, opt_tend, opt_mm, opt_rot, marcas_e, eventos_e),
+                                        use_container_width=True, config=CONFIG_PLOTLY)
+                        st.caption("Use os botões 1m/3m/6m/1a/tudo, arraste o mini-mapa embaixo ou dê zoom com a roda do mouse. "
+                                   "Passe o cursor num ponto para ver a data, o Δ e o documento de origem.")
+
+                        tab_med, tab_est, tab_sit, tab_ia = st.tabs(["📅 Medições por data", "📊 Estatísticas", "🎯 Situação atual", "🧠 Ajuda da IA"])
+
+                        with tab_med:
+                            dif_dias = g["data"].diff().dt.days
+                            dfm = pd.DataFrame({
+                                "Data": g["data"].dt.strftime(FORMATO_DATA_BR),
+                                "Valor": [f"{v:g}{sufixo}" for v in g["valor"]],
+                                "Situação": [ROTULO_STATUS[classificar_valor(v, ref_min, ref_max)] for v in g["valor"]],
+                                "Δ vs anterior": [f"{d:+g}" if pd.notna(d) else "—" for d in g["valor"].diff()],
+                                "Δ %": [f"{(v / a - 1) * 100:+.1f}%" if pd.notna(a) and a else "—"
+                                        for v, a in zip(g["valor"], g["valor"].shift())],
+                                "Dias desde a anterior": [f"{int(d)}" if pd.notna(d) else "—" for d in dif_dias],
+                                "Documento de origem": g["documento"],
+                            }).iloc[::-1]
+                            st.dataframe(dfm, hide_index=True, use_container_width=True)
+                            st.download_button("📥 Baixar este parâmetro (CSV)", data=dfm.to_csv(sep=";", index=False).encode("utf-8-sig"),
+                                               file_name=f"{param_sel}_{paciente_dash_sel}.csv".replace(" ", "_"), mime="text/csv",
+                                               use_container_width=True)
+
+                        with tab_est:
+                            def _fmt(x, f="{:.2f}"):
+                                return f.format(x) if x is not None and not pd.isna(x) else "—"
+                            st.dataframe(pd.DataFrame([
+                                ("Medições", str(est["n"])),
+                                ("Período", f"{est['primeira'].strftime(FORMATO_DATA_BR)} → {est['ultima'].strftime(FORMATO_DATA_BR)}"),
+                                ("Mínimo", f"{est['min'][0]:g}{sufixo} em {est['min'][1].strftime(FORMATO_DATA_BR)}"),
+                                ("Máximo", f"{est['max'][0]:g}{sufixo} em {est['max'][1].strftime(FORMATO_DATA_BR)}"),
+                                ("Média", _fmt(est["media"]) + sufixo), ("Mediana", _fmt(est["mediana"]) + sufixo),
+                                ("Desvio padrão", _fmt(est["desvio"])),
+                                ("Coeficiente de variação", _fmt(est["cv"], "{:.1f}%")),
+                                ("Intervalo médio entre medições", _fmt(est["intervalo_medio"], "{:.0f} dias")),
+                                ("Maior intervalo sem medir", _fmt(est["maior_intervalo"], "{:.0f} dias")),
+                                ("Medições dentro da faixa", _fmt(est["pct_dentro"], "{:.0f}%")),
+                                ("Variação total", f"{est['var_total']:+g}{sufixo}" + (f" ({est['var_pct']:+.1f}%)" if est["var_pct"] is not None else "")),
+                            ], columns=["Indicador", "Valor"]), hide_index=True, use_container_width=True)
+
+                        with tab_sit:
+                            col_info, col_gauge = st.columns([1.2, 1], gap="medium")
+                            with col_info:
+                                if situacao == "sem_ref":
+                                    st.info("ℹ️ Defina a faixa de referência acima para ver a análise automática.")
+                                elif situacao == "abaixo":
+                                    st.error(f"**Atenção:** valor abaixo do normal (mín.: {ref_min:g}) ⬇️")
+                                elif situacao == "acima":
+                                    st.error(f"**Atenção:** valor acima do normal (máx.: {ref_max:g}) ⬆️")
+                                else:
+                                    st.success("**Excelente:** valor dentro dos parâmetros saudáveis! ✅")
+                            with col_gauge:
+                                if tem_faixa:
+                                    limite_max_grafico = max(ref_max * 1.3, valor_atual * 1.2)
+                                    passos = [{'range': [0, ref_min], 'color': "#ffb7a1"}, {'range': [ref_min, ref_max], 'color': "#a1ffb7"},
+                                              {'range': [ref_max, limite_max_grafico], 'color': "#ff9494"}]
+                                else:
+                                    limite_max_grafico = valor_atual * 1.5 if valor_atual > 0 else 1
+                                    passos = []
+                                fig_gauge = go.Figure(go.Indicator(
+                                    mode="gauge+number", value=valor_atual, number={'suffix': sufixo, 'font': {'size': 26}},
+                                    gauge={'axis': {'range': [0, limite_max_grafico], 'tickwidth': 1}, 'bar': {'color': "rgba(0,0,0,0)"},
+                                           'steps': passos, 'threshold': {'line': {'color': "#1f77b4", 'width': 6}, 'thickness': 0.8, 'value': valor_atual}}))
+                                fig_gauge.update_layout(margin=dict(l=15, r=15, t=15, b=15), height=200)
+                                st.plotly_chart(fig_gauge, use_container_width=True)
+
+                        with tab_ia:
+                            st.markdown(f"**O que significa o parâmetro '{param_sel}'?**")
+                            st.caption("Esta é uma explicação geral gerada por IA. Para hipóteses vinculadas a artigos científicos, use a aba independente **🧬 Possíveis causas**.")
+                            expl_key = f"expl_{param_sel}"
+                            if expl_key not in st.session_state:
+                                if st.button("Gerar Explicação Médica (usa IA)", use_container_width=True, key=f"btn_expl_{param_sel}"):
+                                    with st.spinner("A gerar explicação geral..."):
+                                        prompt_explica = (
+                                            f"O utilizador está a ver o parâmetro sanguíneo/exame '{param_sel}' num dashboard veterinário. "
+                                            "Explique de forma muito resumida (máximo 3 parágrafos curtos) o que é este parâmetro, "
+                                            "qual a sua função no organismo do animal, e o que pode significar se estiver demasiado alto ou demasiado baixo."
+                                        )
+                                        try:
+                                            st.session_state[expl_key] = executar_ia_com_fallback(prompt_explica, json_mode=False)
+                                            st.rerun()
+                                        except Exception as e:
+                                            st.error(f"Erro ao gerar explicação: {e}")
+                            else:
+                                st.info(st.session_state[expl_key])
 
             # ---------- TABELA COMPLETA ----------
             with aba_tabela:
-                tabela = df_ex.pivot_table(index="data", columns="parametro", values="valor", aggfunc="last").sort_index(ascending=False)
+                tabela = df_ex.pivot_table(index="data", columns="parametro", values="valor", aggfunc="median").sort_index(ascending=False)
+                st.caption("Dias com mais de uma medição do mesmo parâmetro mostram a mediana do dia.")
                 tabela.index = [d.strftime(FORMATO_DATA_BR) for d in tabela.index]
                 tabela.index.name = "Data"
                 st.dataframe(tabela, use_container_width=True)
@@ -3850,152 +4327,159 @@ with tab8:
                 else:
                     st.info("Nenhum parâmetro foi classificado fora da faixa atual ou como tendência de piora com os dados disponíveis. Você ainda pode pesquisar qualquer parâmetro do histórico.")
 
-                col_param, col_btn = st.columns([3, 1])
-                with col_param:
-                    padrao_lit = candidatos[0] if candidatos else todos_lit[0]
-                    parametro_lit = st.selectbox("Parâmetro para investigar", opcoes_lit,
-                                                 index=opcoes_lit.index(padrao_lit), key="lit_parametro")
-                g_lit = df_ex_lit[df_ex_lit["parametro"] == parametro_lit].sort_values("data").reset_index(drop=True)
-                ultima_lit = g_lit.iloc[-1]
-                status_lit = classificar_valor(ultima_lit["valor"], ultima_lit["ref_min"], ultima_lit["ref_max"])
-                tendencia_linha = mapa_tend.get(parametro_lit)
-                hist_lit = [{
-                    "data": pd.Timestamp(r["data"]).strftime(FORMATO_DATA_BR),
-                    "valor": float(r["valor"]),
-                    "unidade": str(r["unidade"] or ""),
-                    "referencia_min": None if pd.isna(r["ref_min"]) else float(r["ref_min"]),
-                    "referencia_max": None if pd.isna(r["ref_max"]) else float(r["ref_max"]),
-                    "origem_referencia": str(r["origem_ref"]),
-                } for _, r in g_lit.iterrows()]
-                tend_ctx = {
-                    "numero_de_dias_com_medicao": int(tendencia_linha["n"]) if tendencia_linha is not None else len(g_lit),
-                    "evolucao": str(tendencia_linha["evolucao"]) if tendencia_linha is not None else "não calculada",
-                    "tendencia_do_valor": str(tendencia_linha["tendencia"]) if tendencia_linha is not None else "não calculada",
-                    "variacao_percentual": None if tendencia_linha is None or pd.isna(tendencia_linha["delta_pct"]) else float(tendencia_linha["delta_pct"]),
-                    "fora_da_referencia_em_sequencia": int(tendencia_linha["fora_seguidas"]) if tendencia_linha is not None else 0,
-                }
-
-                unidades_param = sorted({str(u).strip() for u in g_lit["unidade"].dropna() if str(u).strip()})
-                unidades_mistas = len(unidades_param) > 1
-                if unidades_mistas:
-                    st.error("Este parâmetro possui unidades diferentes no histórico. As séries foram separadas para evitar uma comparação matemática inválida. Escolha uma série com unidade consistente.")
-                if ("Urinária" in parametro_lit or "Urinário" in parametro_lit) and any(u.lower() == "g/dl" for u in unidades_param):
-                    st.warning("Foi encontrada unidade g/dL em um parâmetro urinário. Confira a unidade original no laudo antes de interpretar o valor.")
-                st.markdown("#### Histórico observado")
-                c1, c2, c3, c4 = st.columns(4)
-                c1.metric("Último resultado", f"{float(ultima_lit['valor']):g} {ultima_lit['unidade'] or ''}".strip())
-                c2.metric("Situação", ROTULO_STATUS[status_lit])
-                c3.metric("Medições", len(g_lit))
-                c4.metric("Datas distintas", g_lit["data"].nunique())
-                st.plotly_chart(
-                    construir_fig_parametro(g_lit, str(ultima_lit["unidade"] or ""),
-                                             ultima_lit["ref_min"], ultima_lit["ref_max"],
-                                             tendencia=True, media_movel=False, rotulos=len(g_lit) <= 8),
-                    use_container_width=True, config=CONFIG_PLOTLY
-                )
-                if g_lit["data"].nunique() < 2:
-                    st.caption("Há apenas uma data de medição: não é possível avaliar uma tendência temporal confiável.")
-
-                with col_btn:
-                    executar_busca_lit = st.button("🔎 Pesquisar literatura", type="primary",
-                                                   use_container_width=True, key="lit_buscar",
-                                                   disabled=unidades_mistas)
-
-                assinatura_lit = json.dumps({
-                    "paciente": paciente_lit, "parametro": parametro_lit, "especie": especie_lit,
-                    "status": status_lit, "historico": hist_lit,
-                }, ensure_ascii=False, sort_keys=True)
-                chave_lit = "lit_resultado_" + hashlib.sha1(assinatura_lit.encode("utf-8")).hexdigest()[:16]
-                if executar_busca_lit:
-                    consulta_lit = termos_busca_veterinaria(parametro_lit, status_lit, especie_lit)
-                    try:
-                        with st.spinner("Consultando artigos científicos no Europe PMC..."):
-                            artigos_lit = buscar_artigos_europepmc(consulta_lit, limite=6)
-                        st.session_state[chave_lit + "_artigos"] = artigos_lit
-                        st.session_state.pop(chave_lit + "_analise", None)
-                        if not artigos_lit:
-                            st.warning("A pesquisa não retornou artigos para esta combinação. Tente outro parâmetro ou consulte diretamente o PubMed.")
-                        elif (tem_gemini or tem_groq) and any(a.get("resumo") for a in artigos_lit):
-                            with st.spinner("Relacionando os resultados ao que a literatura descreve..."):
-                                analise_lit = gerar_sintese_causas_literatura(
-                                    "gato" if especie_lit == "gato" else "cão", parametro_lit,
-                                    ROTULO_STATUS[status_lit], hist_lit, tend_ctx, artigos_lit
-                                )
-                            st.session_state[chave_lit + "_analise"] = analise_lit
-                        elif not (tem_gemini or tem_groq):
-                            st.info("Os artigos foram recuperados. Configure GEMINI_API_KEY ou GROQ_API_KEY para gerar a síntese assistida por IA.")
-                        else:
-                            st.warning("Os artigos recuperados não disponibilizaram resumos. Para evitar inferências a partir apenas dos títulos, não foi gerada uma lista de possíveis causas.")
-                    except Exception as e:
-                        st.error(f"Não foi possível concluir a pesquisa: {str(e)[:500]}")
-
-                artigos_salvos = st.session_state.get(chave_lit + "_artigos", [])
-                analise_salva = st.session_state.get(chave_lit + "_analise")
-                if artigos_salvos:
-                    st.markdown("#### 📚 Publicações encontradas")
-                    fontes_api_lit = sorted({str(a.get("_fonte_api")) for a in artigos_salvos if a.get("_fonte_api")})
-                    if fontes_api_lit:
-                        st.caption("Fonte de recuperação: " + " + ".join(fontes_api_lit))
-                    if any("PubMed" in str(a.get("_fonte_api", "")) for a in artigos_salvos):
-                        st.info("O Europe PMC não estava disponível ou não retornou resultados; os artigos foram recuperados pela API de reserva do PubMed.")
-                    for i, art in enumerate(artigos_salvos, start=1):
-                        with st.expander(f"[{i}] {art.get('titulo', 'Artigo sem título')} ({art.get('ano') or 's.d.'})"):
-                            meta = " · ".join(x for x in [art.get("autores", ""), art.get("revista", ""), art.get("ano", "")] if x)
-                            if meta:
-                                st.caption(meta)
-                            if art.get("resumo"):
-                                st.write(art["resumo"])
-                            else:
-                                st.caption("O registro recuperado não disponibiliza resumo no Europe PMC.")
-                            st.markdown(f"[Abrir publicação]({art['url']})")
-                    if analise_salva:
-                        st.markdown("---")
-                        st.markdown("#### 🧭 Possíveis causas: síntese assistida por IA")
-                        if isinstance(analise_salva, dict):
-                            interpretacao = analise_salva.get("interpretacao")
-                            if interpretacao:
-                                st.write(interpretacao)
-                            causas = analise_salva.get("possiveis_causas", [])
-                            if causas:
-                                for causa in causas:
-                                    titulo_causa = causa.get("causa", "Hipótese não especificada") if isinstance(causa, dict) else str(causa)
-                                    with st.expander(titulo_causa):
-                                        if isinstance(causa, dict):
-                                            if causa.get("relacao_com_o_parametro"):
-                                                st.write(causa["relacao_com_o_parametro"])
-                                            if causa.get("evidencia"):
-                                                st.caption("Força da evidência indicada pela síntese: " + str(causa["evidencia"]))
-                                            if causa.get("o_que_diferenciar"):
-                                                st.markdown("**O que ajuda a diferenciar:** " + str(causa["o_que_diferenciar"]))
-                                            ids_fontes = causa.get("fontes", [])
-                                            if ids_fontes:
-                                                fontes_validas = [artigos_salvos[int(j)-1] for j in ids_fontes
-                                                                  if str(j).isdigit() and 1 <= int(j) <= len(artigos_salvos)]
-                                                if fontes_validas:
-                                                    st.markdown("**Fontes:**")
-                                                    for fonte in fontes_validas:
-                                                        st.markdown(f"- [{fonte.get('titulo','Publicação')}]({fonte['url']}) ({fonte.get('ano') or 's.d.'})")
-                            for rotulo, chave in [
-                                ("Contextos que podem influenciar", "contextos_que_podem_influenciar"),
-                                ("Dados que ainda faltam", "dados_que_faltam"),
-                                ("Pontos para discutir com o veterinário", "pontos_para_discutir_com_o_veterinario"),
-                            ]:
-                                itens = analise_salva.get(chave, [])
-                                if itens:
-                                    st.markdown(f"**{rotulo}**")
-                                    for item in itens:
-                                        st.markdown(f"- {item}")
-                            if analise_salva.get("limites_da_analise"):
-                                st.info("Limites: " + str(analise_salva["limites_da_analise"]))
-                        else:
-                            st.write(analise_salva)
+                modo_lit = st.radio("Tipo de análise", ["🔀 Cruzar todos os parâmetros alterados + medicamentos",
+                                                        "🔬 Investigar um único parâmetro"], key="lit_modo")
+                if modo_lit.startswith("🔀"):
+                    renderizar_analise_cruzada(paciente_lit, especie_lit, df_ex_lit, df_p_lit, tend_lit)
+                else:
+                    col_param, col_btn = st.columns([3, 1])
+                    with col_param:
+                        parametro_lit = st.selectbox("Parâmetro para investigar", opcoes_lit, index=None,
+                                                     placeholder="Escolha um parâmetro", key="lit_parametro")
+                    if parametro_lit is None:
+                        st.info("Escolha um parâmetro para ver o histórico e pesquisar a literatura.")
                     else:
-                        st.caption("A literatura foi recuperada. A síntese clínica será exibida quando houver uma chave de IA configurada.")
+                        g_lit = df_ex_lit[df_ex_lit["parametro"] == parametro_lit].sort_values("data").reset_index(drop=True)
+                        ultima_lit = g_lit.iloc[-1]
+                        status_lit = classificar_valor(ultima_lit["valor"], ultima_lit["ref_min"], ultima_lit["ref_max"])
+                        tendencia_linha = mapa_tend.get(parametro_lit)
+                        hist_lit = [{
+                            "data": pd.Timestamp(r["data"]).strftime(FORMATO_DATA_BR),
+                            "valor": float(r["valor"]),
+                            "unidade": str(r["unidade"] or ""),
+                            "referencia_min": None if pd.isna(r["ref_min"]) else float(r["ref_min"]),
+                            "referencia_max": None if pd.isna(r["ref_max"]) else float(r["ref_max"]),
+                            "origem_referencia": str(r["origem_ref"]),
+                        } for _, r in g_lit.iterrows()]
+                        tend_ctx = {
+                            "numero_de_dias_com_medicao": int(tendencia_linha["n"]) if tendencia_linha is not None else len(g_lit),
+                            "evolucao": str(tendencia_linha["evolucao"]) if tendencia_linha is not None else "não calculada",
+                            "tendencia_do_valor": str(tendencia_linha["tendencia"]) if tendencia_linha is not None else "não calculada",
+                            "variacao_percentual": None if tendencia_linha is None or pd.isna(tendencia_linha["delta_pct"]) else float(tendencia_linha["delta_pct"]),
+                            "fora_da_referencia_em_sequencia": int(tendencia_linha["fora_seguidas"]) if tendencia_linha is not None else 0,
+                        }
 
-                st.markdown("#### 🔗 Pesquisar diretamente")
-                q_pubmed = urllib.parse.quote(termos_busca_veterinaria(parametro_lit, status_lit, especie_lit))
-                st.markdown(f"[Abrir esta busca no PubMed](https://pubmed.ncbi.nlm.nih.gov/?term={q_pubmed}) · [Abrir no Europe PMC](https://europepmc.org/search?query={q_pubmed})")
-                st.caption("A consulta à base científica utiliza apenas espécie e nome do parâmetro. O nome do paciente e os dados identificáveis não são enviados à API de literatura.")
+                        unidades_param = sorted({str(u).strip() for u in g_lit["unidade"].dropna() if str(u).strip()})
+                        unidades_mistas = len(unidades_param) > 1
+                        if unidades_mistas:
+                            st.error("Este parâmetro possui unidades diferentes no histórico. As séries foram separadas para evitar uma comparação matemática inválida. Escolha uma série com unidade consistente.")
+                        if ("Urinária" in parametro_lit or "Urinário" in parametro_lit) and any(u.lower() == "g/dl" for u in unidades_param):
+                            st.warning("Foi encontrada unidade g/dL em um parâmetro urinário. Confira a unidade original no laudo antes de interpretar o valor.")
+                        st.markdown("#### Histórico observado")
+                        c1, c2, c3, c4 = st.columns(4)
+                        c1.metric("Último resultado", f"{float(ultima_lit['valor']):g} {ultima_lit['unidade'] or ''}".strip())
+                        c2.metric("Situação", ROTULO_STATUS[status_lit])
+                        c3.metric("Medições", len(g_lit))
+                        c4.metric("Datas distintas", g_lit["data"].nunique())
+                        st.plotly_chart(
+                            construir_fig_parametro(g_lit, str(ultima_lit["unidade"] or ""),
+                                                     ultima_lit["ref_min"], ultima_lit["ref_max"],
+                                                     tendencia=True, media_movel=False, rotulos=len(g_lit) <= 8),
+                            use_container_width=True, config=CONFIG_PLOTLY
+                        )
+                        if g_lit["data"].nunique() < 2:
+                            st.caption("Há apenas uma data de medição: não é possível avaliar uma tendência temporal confiável.")
+
+                        with col_btn:
+                            executar_busca_lit = st.button("🔎 Pesquisar literatura", type="primary",
+                                                           use_container_width=True, key="lit_buscar",
+                                                           disabled=unidades_mistas)
+
+                        assinatura_lit = json.dumps({
+                            "paciente": paciente_lit, "parametro": parametro_lit, "especie": especie_lit,
+                            "status": status_lit, "historico": hist_lit,
+                        }, ensure_ascii=False, sort_keys=True)
+                        chave_lit = "lit_resultado_" + hashlib.sha1(assinatura_lit.encode("utf-8")).hexdigest()[:16]
+                        if executar_busca_lit:
+                            consulta_lit = termos_busca_veterinaria(parametro_lit, status_lit, especie_lit)
+                            try:
+                                with st.spinner("Consultando artigos científicos no Europe PMC..."):
+                                    artigos_lit = buscar_artigos_europepmc(consulta_lit, limite=6)
+                                st.session_state[chave_lit + "_artigos"] = artigos_lit
+                                st.session_state.pop(chave_lit + "_analise", None)
+                                if not artigos_lit:
+                                    st.warning("A pesquisa não retornou artigos para esta combinação. Tente outro parâmetro ou consulte diretamente o PubMed.")
+                                elif (tem_gemini or tem_groq) and any(a.get("resumo") for a in artigos_lit):
+                                    with st.spinner("Relacionando os resultados ao que a literatura descreve..."):
+                                        analise_lit = gerar_sintese_causas_literatura(
+                                            "gato" if especie_lit == "gato" else "cão", parametro_lit,
+                                            ROTULO_STATUS[status_lit], hist_lit, tend_ctx, artigos_lit
+                                        )
+                                    st.session_state[chave_lit + "_analise"] = analise_lit
+                                elif not (tem_gemini or tem_groq):
+                                    st.info("Os artigos foram recuperados. Configure GEMINI_API_KEY ou GROQ_API_KEY para gerar a síntese assistida por IA.")
+                                else:
+                                    st.warning("Os artigos recuperados não disponibilizaram resumos. Para evitar inferências a partir apenas dos títulos, não foi gerada uma lista de possíveis causas.")
+                            except Exception as e:
+                                st.error(f"Não foi possível concluir a pesquisa: {str(e)[:500]}")
+
+                        artigos_salvos = st.session_state.get(chave_lit + "_artigos", [])
+                        analise_salva = st.session_state.get(chave_lit + "_analise")
+                        if artigos_salvos:
+                            st.markdown("#### 📚 Publicações encontradas")
+                            fontes_api_lit = sorted({str(a.get("_fonte_api")) for a in artigos_salvos if a.get("_fonte_api")})
+                            if fontes_api_lit:
+                                st.caption("Fonte de recuperação: " + " + ".join(fontes_api_lit))
+                            if any("PubMed" in str(a.get("_fonte_api", "")) for a in artigos_salvos):
+                                st.info("O Europe PMC não estava disponível ou não retornou resultados; os artigos foram recuperados pela API de reserva do PubMed.")
+                            for i, art in enumerate(artigos_salvos, start=1):
+                                with st.expander(f"[{i}] {art.get('titulo', 'Artigo sem título')} ({art.get('ano') or 's.d.'})"):
+                                    meta = " · ".join(x for x in [art.get("autores", ""), art.get("revista", ""), art.get("ano", "")] if x)
+                                    if meta:
+                                        st.caption(meta)
+                                    if art.get("resumo"):
+                                        st.write(art["resumo"])
+                                    else:
+                                        st.caption("O registro recuperado não disponibiliza resumo no Europe PMC.")
+                                    st.markdown(f"[Abrir publicação]({art['url']})")
+                            if analise_salva:
+                                st.markdown("---")
+                                st.markdown("#### 🧭 Possíveis causas: síntese assistida por IA")
+                                if isinstance(analise_salva, dict):
+                                    interpretacao = analise_salva.get("interpretacao")
+                                    if interpretacao:
+                                        st.write(interpretacao)
+                                    causas = analise_salva.get("possiveis_causas", [])
+                                    if causas:
+                                        for causa in causas:
+                                            titulo_causa = causa.get("causa", "Hipótese não especificada") if isinstance(causa, dict) else str(causa)
+                                            with st.expander(titulo_causa):
+                                                if isinstance(causa, dict):
+                                                    if causa.get("relacao_com_o_parametro"):
+                                                        st.write(causa["relacao_com_o_parametro"])
+                                                    if causa.get("evidencia"):
+                                                        st.caption("Força da evidência indicada pela síntese: " + str(causa["evidencia"]))
+                                                    if causa.get("o_que_diferenciar"):
+                                                        st.markdown("**O que ajuda a diferenciar:** " + str(causa["o_que_diferenciar"]))
+                                                    ids_fontes = causa.get("fontes", [])
+                                                    if ids_fontes:
+                                                        fontes_validas = [artigos_salvos[int(j)-1] for j in ids_fontes
+                                                                          if str(j).isdigit() and 1 <= int(j) <= len(artigos_salvos)]
+                                                        if fontes_validas:
+                                                            st.markdown("**Fontes:**")
+                                                            for fonte in fontes_validas:
+                                                                st.markdown(f"- [{fonte.get('titulo','Publicação')}]({fonte['url']}) ({fonte.get('ano') or 's.d.'})")
+                                    for rotulo, chave in [
+                                        ("Contextos que podem influenciar", "contextos_que_podem_influenciar"),
+                                        ("Dados que ainda faltam", "dados_que_faltam"),
+                                        ("Pontos para discutir com o veterinário", "pontos_para_discutir_com_o_veterinario"),
+                                    ]:
+                                        itens = analise_salva.get(chave, [])
+                                        if itens:
+                                            st.markdown(f"**{rotulo}**")
+                                            for item in itens:
+                                                st.markdown(f"- {item}")
+                                    if analise_salva.get("limites_da_analise"):
+                                        st.info("Limites: " + str(analise_salva["limites_da_analise"]))
+                                else:
+                                    st.write(analise_salva)
+                            else:
+                                st.caption("A literatura foi recuperada. A síntese clínica será exibida quando houver uma chave de IA configurada.")
+
+                        st.markdown("#### 🔗 Pesquisar diretamente")
+                        q_pubmed = urllib.parse.quote(termos_busca_veterinaria(parametro_lit, status_lit, especie_lit))
+                        st.markdown(f"[Abrir esta busca no PubMed](https://pubmed.ncbi.nlm.nih.gov/?term={q_pubmed}) · [Abrir no Europe PMC](https://europepmc.org/search?query={q_pubmed})")
+                        st.caption("A consulta à base científica utiliza apenas espécie e nome do parâmetro. O nome do paciente e os dados identificáveis não são enviados à API de literatura.")
 
 # ==========================================
 # SEPARADOR 5: CONSULTAS E RELATÓRIO DA IA
