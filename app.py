@@ -22,6 +22,7 @@ import hashlib
 import hmac
 import difflib
 import unicodedata
+import xml.etree.ElementTree as ET
 from plotly.subplots import make_subplots
 
 # Bibliotecas de extração local
@@ -36,6 +37,8 @@ except ImportError:
     FPDF_DISPONIVEL = False
 
 st.set_page_config(page_title="Relatório do Pet", page_icon="🐕", layout="wide")
+
+VERSAO_APP = "2.0 - Catálogo de parâmetros + fallback PubMed"
 
 # ==========================================
 # DATAS: PADRÃO BRASILEIRO (DD/MM/AAAA)
@@ -288,6 +291,14 @@ def _foto_para_part(img, lado_max=2400, qualidade=92):
 # ==========================================
 # SQL que cria a coluna dos itens estruturados (medicamentos, achados, retornos). Rode uma vez no Supabase.
 SQL_COLUNA_ITENS = "alter table historico add column if not exists itens jsonb default '{}'::jsonb;"
+
+# Catálogo permanente de parâmetros personalizados por paciente.
+# Rode uma única vez no SQL Editor do Supabase antes de usar o cadastro permanente.
+SQL_COLUNA_PARAMETROS_PERSONALIZADOS = (
+    "alter table perfil add column if not exists parametros_personalizados jsonb "
+    "not null default '[]'::jsonb; "
+    "notify pgrst, 'reload schema';"
+)
 
 def _erro_coluna_itens(e):
     t = str(e).lower()
@@ -562,6 +573,38 @@ def carregar_perfil(nome_pet):
     except Exception:
         return {}
 
+
+def carregar_catalogo_parametros(nome_pet):
+    """Lê o catálogo permanente de parâmetros do perfil do paciente."""
+    perfil = carregar_perfil(nome_pet)
+    bruto = perfil.get("parametros_personalizados", []) if isinstance(perfil, dict) else []
+    if isinstance(bruto, str):
+        try:
+            bruto = json.loads(bruto)
+        except Exception:
+            bruto = []
+    return bruto if isinstance(bruto, list) else []
+
+
+def salvar_catalogo_parametros(nome_pet, catalogo):
+    """Guarda o catálogo no próprio perfil, preservando foto, raça e nascimento."""
+    try:
+        nome_pet = str(nome_pet or "").strip()
+        if not nome_pet:
+            raise ValueError("Informe o nome do paciente para salvar o catálogo.")
+        existentes = supabase.table("perfil").select("nome_pet").eq("nome_pet", nome_pet).execute().data or []
+        if existentes:
+            supabase.table("perfil").update({"parametros_personalizados": catalogo}).eq("nome_pet", nome_pet).execute()
+        else:
+            supabase.table("perfil").insert({
+                "nome_pet": nome_pet,
+                "parametros_personalizados": catalogo,
+            }).execute()
+        _buscar_perfil.clear()
+        return True, ""
+    except Exception as e:
+        return False, str(e)
+
 # ==========================================
 # ANÁLISE LOCAL DOS EXAMES (SEM IA)
 # ==========================================
@@ -683,8 +726,37 @@ for _nome, _lista in _APELIDOS.items():
     for _ap in _lista:
         _ALIAS_MAP[_chave_param(_ap)] = _nome
 
+# Estas estruturas são recarregadas com o catálogo persistido do paciente ativo.
+_CATALOGO_ALIAS_ATIVO = {}
+_CATALOGO_UNIDADES_ATIVO = {}
+_CATALOGO_GRUPOS_ATIVO = {}
+
+
+def configurar_catalogo_parametros(catalogo):
+    """Ativa aliases, unidade padrão e grupo definidos pelo utilizador para o paciente."""
+    global _CATALOGO_ALIAS_ATIVO, _CATALOGO_UNIDADES_ATIVO, _CATALOGO_GRUPOS_ATIVO
+    aliases, unidades, grupos = {}, {}, {}
+    for item in catalogo or []:
+        if not isinstance(item, dict):
+            continue
+        nome = str(item.get("nome_padrao") or "").strip()
+        if not nome:
+            continue
+        chave_nome = _chave_param(nome)
+        aliases[chave_nome] = nome
+        unidades[chave_nome] = str(item.get("unidade_padrao") or "").strip()
+        grupos[chave_nome] = str(item.get("grupo") or "Outros").strip() or "Outros"
+        for apelido in item.get("aliases") or []:
+            chave_alias = _chave_param(apelido)
+            if chave_alias:
+                aliases.setdefault(chave_alias, nome)
+    _CATALOGO_ALIAS_ATIVO = aliases
+    _CATALOGO_UNIDADES_ATIVO = unidades
+    _CATALOGO_GRUPOS_ATIVO = grupos
+
+
 def normalizar_nome_parametro(nome):
-    """'HGB', 'Hemoglobina (HGB)' e 'hemoglobina' viram 'Hemoglobina'; 'peso_kg' vira 'Peso'."""
+    """Padroniza aliases conhecidos e aliases permanentes do paciente ativo."""
     original = str(nome).strip()
     if re.search(r"\(\s*(%|abs|relat)", original, re.I):
         candidatos = [_chave_param(original)]          # '(%)' e '(absoluto)' são grandezas diferentes
@@ -692,10 +764,12 @@ def normalizar_nome_parametro(nome):
         candidatos = [_chave_param(original), _chave_param(re.sub(r"\(.*?\)", "", original))]
         candidatos += [_chave_param(m) for m in re.findall(r"\((.*?)\)", original)]
     for c in candidatos:
+        if c in _CATALOGO_ALIAS_ATIVO:
+            return _CATALOGO_ALIAS_ATIVO[c]
         if c in _ALIAS_MAP:
             return _ALIAS_MAP[c]
     if "_" in original and " " not in original:
-        return original.replace("_", " ").strip().capitalize()      # 'lasap_total_doses' -> 'Lasap total doses'
+        return original.replace("_", " ").strip().capitalize()
     return original
 
 # Faixas GENÉRICAS (variam por laboratório; a faixa impressa no laudo sempre prevalece)
@@ -742,12 +816,16 @@ _CONTAGENS_ABSOLUTAS = {"Neutrófilos", "Segmentados", "Bastonetes", "Linfócito
 _RE_PARAM_IGNORADO = re.compile(r"^(idade( |$)|numero (de )?afericoes)")
 
 def grupo_parametro(nome):
-    base = re.sub(r"\s*\(.*?\)\s*", "", str(nome)).strip()
-    if nome in _PARAMS_ACOMPANHAMENTO:
+    nome_pad = normalizar_nome_parametro(nome)
+    base = re.sub(r"\s*\(.*?\)\s*", "", str(nome_pad)).strip()
+    grupo_personalizado = _CATALOGO_GRUPOS_ATIVO.get(_chave_param(nome_pad))
+    if grupo_personalizado:
+        return grupo_personalizado
+    if nome_pad in _PARAMS_ACOMPANHAMENTO:
         return "Acompanhamento"
-    if "citolog" in _chave_param(nome):
+    if "citolog" in _chave_param(nome_pad):
         return "Citologia"
-    if re.search(r"urin|por campo|na urina", _chave_param(nome)):
+    if re.search(r"urin|por campo|na urina", _chave_param(nome_pad)):
         return "Urina"
     if base in _GRUPO_HEMOGRAMA:
         return "Hemograma"
@@ -864,10 +942,10 @@ def detectar_duplicidades_parametros(params):
 
 
 def normalizar_parametros(params):
-    """Padroniza nomes e números. Em colisões, conserva a primeira ocorrência.
+    """Padroniza nomes, números e unidades usando o catálogo ativo.
 
-    A interface verifica as colisões antes de salvar; aqui não sobrescrevemos
-    silenciosamente o primeiro valor, inclusive quando a IA devolve uma lista.
+    Em colisões, conserva a primeira ocorrência; a interface verifica e bloqueia
+    as colisões antes de permitir o salvamento.
     """
     saida, vistos = {}, set()
     for nome, bruto in _iterar_parametros(params):
@@ -875,6 +953,8 @@ def normalizar_parametros(params):
         if valor is None:
             continue
         nome_pad = normalizar_nome_parametro(nome)
+        if not unid:
+            unid = _CATALOGO_UNIDADES_ATIVO.get(_chave_param(nome_pad), "")
         if motivo_parametro_ignorado(nome_pad):
             continue
         chave = _chave_param(nome_pad)
@@ -883,6 +963,82 @@ def normalizar_parametros(params):
         vistos.add(chave)
         saida[nome_pad] = {"valor": valor, "unidade": unid, "ref_min": rmin, "ref_max": rmax}
     return saida
+
+
+_GRUPOS_PARAMETROS_CATALOGO = ["Hemograma", "Bioquímica", "Urina", "Citologia", "Acompanhamento", "Outros"]
+
+
+def registrar_parametro_personalizado(nome, aliases, unidade, grupo, nome_pet):
+    """Insere ou atualiza a definição permanente no perfil do paciente."""
+    nome_original = str(nome or "").strip()
+    if not nome_original:
+        raise ValueError("Informe o nome oficial do parâmetro.")
+    nome_pad = normalizar_nome_parametro(nome_original)
+    chave_nome = _chave_param(nome_pad)
+    if chave_nome in _ALIAS_MAP:
+        raise ValueError(f"'{nome_original}' já pertence ao catálogo padrão ({_ALIAS_MAP[chave_nome]}).")
+    if grupo not in _GRUPOS_PARAMETROS_CATALOGO:
+        raise ValueError("Selecione um grupo válido.")
+
+    lista_aliases = []
+    for alias in aliases or []:
+        alias = str(alias).strip()
+        chave_alias = _chave_param(alias)
+        if alias and chave_alias and chave_alias != chave_nome:
+            if chave_alias in _ALIAS_MAP and _ALIAS_MAP[chave_alias] != nome_pad:
+                raise ValueError(f"A abreviação '{alias}' já é reconhecida como {_ALIAS_MAP[chave_alias]}.")
+            if chave_alias in _CATALOGO_ALIAS_ATIVO and _CATALOGO_ALIAS_ATIVO[chave_alias] != nome_pad:
+                raise ValueError(f"A abreviação '{alias}' já está associada a {_CATALOGO_ALIAS_ATIVO[chave_alias]}.")
+            if all(_chave_param(x) != chave_alias for x in lista_aliases):
+                lista_aliases.append(alias)
+
+    catalogo = carregar_catalogo_parametros(nome_pet)
+    # Não permite que um alias de outra definição seja reutilizado por engano.
+    for item in catalogo:
+        outro_nome = str(item.get("nome_padrao") or "").strip()
+        if _chave_param(outro_nome) == chave_nome:
+            continue  # atualização da definição já existente
+        chaves_outro = {_chave_param(outro_nome)} | {_chave_param(x) for x in (item.get("aliases") or [])}
+        conflito = next((x for x in [nome_pad] + lista_aliases if _chave_param(x) in chaves_outro), None)
+        if conflito:
+            raise ValueError(f"'{conflito}' já está vinculado ao parâmetro '{outro_nome}'.")
+
+    registro = {
+        "nome_padrao": nome_pad,
+        "aliases": lista_aliases,
+        "unidade_padrao": str(unidade or "").strip(),
+        "grupo": grupo,
+    }
+    atualizado = False
+    for i, item in enumerate(catalogo):
+        if _chave_param(item.get("nome_padrao", "")) == chave_nome:
+            catalogo[i] = registro
+            atualizado = True
+            break
+    if not atualizado:
+        catalogo.append(registro)
+    ok, erro = salvar_catalogo_parametros(nome_pet, catalogo)
+    if not ok:
+        raise RuntimeError(
+            "Não foi possível persistir o catálogo no Supabase. Confira se a coluna "
+            "'parametros_personalizados' foi criada na tabela perfil. Detalhe: " + erro
+        )
+    configurar_catalogo_parametros(catalogo)
+    return registro, catalogo
+
+
+def remover_parametro_personalizado(nome, nome_pet):
+    """Remove uma definição do catálogo, sem apagar medições já registradas."""
+    chave = _chave_param(nome)
+    catalogo = carregar_catalogo_parametros(nome_pet)
+    novo = [x for x in catalogo if _chave_param(x.get("nome_padrao", "")) != chave]
+    if len(novo) == len(catalogo):
+        return False, "Parâmetro não encontrado no catálogo."
+    ok, erro = salvar_catalogo_parametros(nome_pet, novo)
+    if ok:
+        configurar_catalogo_parametros(novo)
+        return True, ""
+    return False, erro
 
 # ==========================================
 # ITENS ESTRUTURADOS DA RECEITA (medicamentos, achados, retornos)
@@ -1833,9 +1989,113 @@ def termos_busca_veterinaria(parametro, situacao, especie):
     return f"({base}) AND ({direcao}) AND ({taxon})"
 
 
+def _http_ler_url(url, timeout=18, tentativas=2):
+    """GET com User-Agent, repetição curta para 429/5xx e erros transitórios de rede."""
+    ultimo_erro = None
+    for tentativa in range(tentativas):
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "RelatorioPet/2.1 (veterinary literature search; contact configured in NCBI_EMAIL)"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resposta:
+                return resposta.read()
+        except urllib.error.HTTPError as e:
+            ultimo_erro = e
+            repetivel = e.code in (408, 425, 429, 500, 502, 503, 504)
+            if not repetivel or tentativa == tentativas - 1:
+                raise
+            espera = min(2 ** tentativa, 4)
+            retry_after = e.headers.get("Retry-After") if e.headers else None
+            if retry_after:
+                try:
+                    espera = min(max(float(retry_after), 1), 8)
+                except ValueError:
+                    pass
+            time.sleep(espera)
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            ultimo_erro = e
+            if tentativa == tentativas - 1:
+                raise
+            time.sleep(min(2 ** tentativa, 4))
+    raise ultimo_erro or RuntimeError("Falha de rede sem detalhe disponível.")
+
+
+def _texto_xml(elemento):
+    return " ".join("".join(elemento.itertext()).split()) if elemento is not None else ""
+
+
+def _buscar_artigos_pubmed(consulta, limite=6):
+    """Fallback automático via NCBI E-utilities (PubMed), sem exigir chave para baixo volume."""
+    base = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
+    params = {
+        "db": "pubmed", "term": consulta, "retmode": "json",
+        "retmax": min(max(int(limite), 1), 8), "sort": "relevance",
+        "tool": "RelatorioPet",
+    }
+    email = str(st.secrets.get("NCBI_EMAIL", "")).strip()
+    api_key = str(st.secrets.get("NCBI_API_KEY", "")).strip()
+    if email:
+        params["email"] = email
+    if api_key:
+        params["api_key"] = api_key
+
+    url_busca = base + "esearch.fcgi?" + urllib.parse.urlencode(params)
+    busca = json.loads(_http_ler_url(url_busca).decode("utf-8"))
+    ids = busca.get("esearchresult", {}).get("idlist", [])
+    if not ids:
+        return []
+
+    params_fetch = {"db": "pubmed", "id": ",".join(ids), "retmode": "xml", "tool": "RelatorioPet"}
+    if email:
+        params_fetch["email"] = email
+    if api_key:
+        params_fetch["api_key"] = api_key
+    xml_bytes = _http_ler_url(base + "efetch.fcgi?" + urllib.parse.urlencode(params_fetch))
+    raiz = ET.fromstring(xml_bytes)
+
+    artigos = []
+    for registro in raiz.findall(".//PubmedArticle"):
+        medline = registro.find(".//MedlineCitation")
+        article = medline.find(".//Article") if medline is not None else None
+        if article is None:
+            continue
+        titulo = _texto_xml(article.find("ArticleTitle"))
+        if not titulo:
+            continue
+        abstract_parts = article.findall(".//Abstract/AbstractText")
+        resumo = " ".join(_texto_xml(x) for x in abstract_parts if _texto_xml(x)).strip()
+        autores = []
+        for autor in article.findall(".//AuthorList/Author"):
+            sobrenome = _texto_xml(autor.find("LastName"))
+            nome = _texto_xml(autor.find("ForeName"))
+            coletividade = _texto_xml(autor.find("CollectiveName"))
+            autor_txt = (f"{sobrenome} {nome}".strip() if sobrenome or nome else coletividade)
+            if autor_txt:
+                autores.append(autor_txt)
+        revista = _texto_xml(article.find(".//Journal/Title"))
+        ano = _texto_xml(article.find(".//Journal/JournalIssue/PubDate/Year"))
+        if not ano:
+            ano = _texto_xml(article.find(".//Journal/JournalIssue/PubDate/MedlineDate"))[:4]
+        pmid = _texto_xml(medline.find("PMID")) if medline is not None else ""
+        doi = ""
+        for artigo_id in registro.findall(".//PubmedData/ArticleIdList/ArticleId"):
+            if artigo_id.attrib.get("IdType", "").lower() == "doi":
+                doi = _texto_xml(artigo_id)
+                break
+        url_artigo = "https://pubmed.ncbi.nlm.nih.gov/" + pmid + "/" if pmid else "https://pubmed.ncbi.nlm.nih.gov/"
+        artigos.append({
+            "titulo": titulo, "ano": ano[:4], "autores": ", ".join(autores[:8]),
+            "revista": revista, "doi": doi, "pmid": pmid, "pmcid": "",
+            "resumo": resumo[:4500], "url": url_artigo, "acesso_aberto": False,
+            "_fonte_api": "PubMed (fallback NCBI)",
+        })
+    return artigos
+
+
 @st.cache_data(ttl=86400, show_spinner=False)
 def buscar_artigos_europepmc(consulta, limite=6):
-    """Busca artigos na API pública Europe PMC e devolve metadados + resumo + URL."""
+    """Tenta Europe PMC; repete falhas transitórias e usa PubMed como reserva."""
     endpoint = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
     params = urllib.parse.urlencode({
         "query": consulta,
@@ -1843,44 +2103,66 @@ def buscar_artigos_europepmc(consulta, limite=6):
         "pageSize": min(max(int(limite), 1), 8),
         "resultType": "core",
     })
-    req = urllib.request.Request(
-        f"{endpoint}?{params}",
-        headers={"User-Agent": "RelatorioPet/2.0 (veterinary literature search)"},
-    )
-    with urllib.request.urlopen(req, timeout=20) as resposta:
-        payload = json.loads(resposta.read().decode("utf-8"))
-
+    erro_europe = None
+    europe_respondeu = False
     artigos = []
-    for item in payload.get("resultList", {}).get("result", []):
-        titulo = re.sub(r"\s+", " ", str(item.get("title") or "")).strip()
-        if not titulo:
-            continue
-        resumo = re.sub(r"<[^>]*>", " ", str(item.get("abstractText") or ""))
-        resumo = re.sub(r"\s+", " ", resumo).strip()
-        pmid = str(item.get("pmid") or "").strip()
-        pmcid = str(item.get("pmcid") or "").strip()
-        doi = str(item.get("doi") or "").strip()
-        if doi:
-            url_artigo = "https://doi.org/" + doi
-        elif pmid:
-            url_artigo = f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/"
-        elif pmcid:
-            url_artigo = f"https://europepmc.org/articles/{pmcid}"
-        else:
-            url_artigo = "https://europepmc.org/search?query=" + urllib.parse.quote(titulo)
-        artigos.append({
-            "titulo": titulo,
-            "ano": str(item.get("pubYear") or item.get("firstPublicationDate") or "")[:4],
-            "autores": str(item.get("authorString") or ""),
-            "revista": str(item.get("journalTitle") or ""),
-            "doi": doi,
-            "pmid": pmid,
-            "pmcid": pmcid,
-            "resumo": resumo[:4500],
-            "url": url_artigo,
-            "acesso_aberto": str(item.get("isOpenAccess") or "N").upper() == "Y",
-        })
-    return artigos
+    try:
+        payload = json.loads(_http_ler_url(f"{endpoint}?{params}").decode("utf-8"))
+        europe_respondeu = True
+        for item in payload.get("resultList", {}).get("result", []):
+            titulo = re.sub(r"\s+", " ", str(item.get("title") or "")).strip()
+            if not titulo:
+                continue
+            resumo = re.sub(r"<[^>]*>", " ", str(item.get("abstractText") or ""))
+            resumo = re.sub(r"\s+", " ", resumo).strip()
+            pmid = str(item.get("pmid") or "").strip()
+            pmcid = str(item.get("pmcid") or "").strip()
+            doi = str(item.get("doi") or "").strip()
+            if doi:
+                url_artigo = "https://doi.org/" + doi
+            elif pmid:
+                url_artigo = f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/"
+            elif pmcid:
+                url_artigo = f"https://europepmc.org/articles/{pmcid}"
+            else:
+                url_artigo = "https://europepmc.org/search?query=" + urllib.parse.quote(titulo)
+            artigos.append({
+                "titulo": titulo,
+                "ano": str(item.get("pubYear") or item.get("firstPublicationDate") or "")[:4],
+                "autores": str(item.get("authorString") or ""),
+                "revista": str(item.get("journalTitle") or ""),
+                "doi": doi,
+                "pmid": pmid,
+                "pmcid": pmcid,
+                "resumo": resumo[:4500],
+                "url": url_artigo,
+                "acesso_aberto": str(item.get("isOpenAccess") or "N").upper() == "Y",
+                "_fonte_api": "Europe PMC",
+            })
+    except Exception as e:
+        erro_europe = e
+
+    if artigos:
+        return artigos
+
+    # Use PubMed se Europe PMC falhar ou responder sem resultados.
+    try:
+        artigos_pubmed = _buscar_artigos_pubmed(consulta, limite)
+    except Exception as erro_pubmed:
+        estado_europe = ("sem resultados" if europe_respondeu else str(erro_europe)[:180])
+        raise RuntimeError(
+            f"Europe PMC: {estado_europe}. A busca de reserva no PubMed também falhou "
+            f"({str(erro_pubmed)[:180]}). Tente novamente mais tarde ou abra a busca diretamente no PubMed."
+        ) from erro_pubmed
+
+    if artigos_pubmed:
+        return artigos_pubmed
+    if erro_europe is not None:
+        raise RuntimeError(
+            f"Europe PMC está indisponível ({str(erro_europe)[:180]}). "
+            "O PubMed respondeu, mas não encontrou artigos para esta consulta."
+        ) from erro_europe
+    return []
 
 
 def gerar_sintese_causas_literatura(especie, parametro, situacao, historico, tendencia, artigos):
@@ -2230,6 +2512,9 @@ def gerar_relatorio_debug(especie="cao"):
     rel["config"] = {                                   # só "sim/não": nenhuma chave secreta é exibida
         "Chave Gemini configurada": "GEMINI_API_KEY" in st.secrets,
         "Chave Groq configurada": "GROQ_API_KEY" in st.secrets,
+        "E-mail NCBI configurado (opcional)": bool(str(st.secrets.get("NCBI_EMAIL", "")).strip()),
+        "Chave NCBI configurada (opcional)": bool(str(st.secrets.get("NCBI_API_KEY", "")).strip()),
+        "Pesquisa bibliográfica": "Europe PMC com fallback PubMed (NCBI E-utilities)",
         "Modelo Gemini": _modelo_gemini(),
         "Modelo Groq": str(st.secrets.get("GROQ_MODEL", "openai/gpt-oss-120b")),
         "Espécie usada nas referências": especie,
@@ -2346,6 +2631,7 @@ with st.sidebar:
     st.title("🐾 Perfil do Pet")
     nome_perfil = st.text_input("Nome do Paciente", value="Mike", key="nome_perfil")
 
+    configurar_catalogo_parametros(carregar_catalogo_parametros(nome_perfil))
     perfil_dados = carregar_perfil(nome_perfil)
     raca_atual = perfil_dados.get("raca", "")
     raca_input = st.text_input("🐕 Espécie / Raça", value=raca_atual, placeholder="Ex: Cão - Golden Retriever")
@@ -2470,6 +2756,13 @@ with tab1:
     st.markdown("### 📸 Digitalizar Documento")
     _banner_coluna_itens()
     nome_paciente = st.text_input("👤 Nome do Paciente / Pet:", value=nome_perfil)
+    configurar_catalogo_parametros(carregar_catalogo_parametros(nome_paciente))
+
+    if st.session_state.get("erro_catalogo_parametros"):
+        st.warning("O cadastro permanente ainda não está disponível. No SQL Editor do Supabase, rode o comando abaixo. "
+                   "O registro do exame continua funcionando, mas as definições não serão reutilizadas até criar a coluna.")
+        st.code(SQL_COLUNA_PARAMETROS_PERSONALIZADOS, language="sql")
+        st.caption("Detalhe técnico: " + str(st.session_state.get("erro_catalogo_parametros"))[:250])
 
     arquivo_upload = st.file_uploader("Arraste a foto ou ficheiro PDF do exame", type=["jpg", "jpeg", "png", "pdf"])
 
@@ -2547,7 +2840,8 @@ with tab1:
             # Limpa os campos do formulário auxiliar no rerun seguinte à inclusão.
             if st.session_state.pop("_limpar_form_param_manual", False):
                 for _k in ("novo_param_nome", "novo_param_valor", "novo_param_unidade",
-                           "novo_param_ref_min", "novo_param_ref_max"):
+                           "novo_param_ref_min", "novo_param_ref_max", "novo_param_aliases",
+                           "novo_param_grupo", "novo_param_guardar_catalogo"):
                     st.session_state.pop(_k, None)
 
             with st.expander("➕ Adicionar parâmetro que a IA não reconheceu", expanded=False):
@@ -2572,6 +2866,15 @@ with tab1:
                     with _c_max:
                         novo_param_ref_max_txt = st.text_input("Referência máxima (opcional)",
                                                                key="novo_param_ref_max", placeholder="Ex.: 10")
+                    novo_param_aliases = st.text_input(
+                        "Abreviações ou outros nomes (opcional, separados por vírgula)",
+                        key="novo_param_aliases", placeholder="Ex.: PCR, CRP, proteína C reativa")
+                    novo_param_grupo = st.selectbox(
+                        "Grupo para os gráficos", _GRUPOS_PARAMETROS_CATALOGO,
+                        index=_GRUPOS_PARAMETROS_CATALOGO.index("Outros"), key="novo_param_grupo")
+                    guardar_no_catalogo = st.checkbox(
+                        "Salvar nome, abreviações, unidade e grupo no cadastro permanente deste paciente",
+                        value=True, key="novo_param_guardar_catalogo")
                     adicionar_param = st.form_submit_button("➕ Adicionar ao documento", use_container_width=True)
 
                 if adicionar_param:
@@ -2601,26 +2904,82 @@ with tab1:
                     elif motivo_parametro_ignorado(nome_pad):
                         st.error("Esse campo não é uma medida clínica e não será incluído nos gráficos.")
                     else:
-                        novo_bruto = {"valor": valor_digitado,
-                                      "unidade": novo_param_unidade.strip(),
-                                      "ref_min": ref_min_digitada,
-                                      "ref_max": ref_max_digitada}
-                        parametros_existentes[nome_pad] = novo_bruto
-                        st.session_state.dados_ia["parametros"] = parametros_existentes
+                        unidade_digitada = novo_param_unidade.strip()
+                        erro_persistencia_catalogo = ""
+                        erro_validacao_catalogo = ""
+                        guardou_no_catalogo = False
+                        if guardar_no_catalogo:
+                            aliases_digitados = [x.strip() for x in re.split(r"[,;]", novo_param_aliases) if x.strip()]
+                            try:
+                                _, catalogo_atualizado = registrar_parametro_personalizado(
+                                    nome_digitado, aliases_digitados, unidade_digitada,
+                                    novo_param_grupo, nome_paciente)
+                                configurar_catalogo_parametros(catalogo_atualizado)
+                                guardou_no_catalogo = True
+                                st.session_state.pop("erro_catalogo_parametros", None)
+                            except RuntimeError as e:
+                                # A medição atual continua válida; apenas o cadastro permanente depende do SQL.
+                                erro_persistencia_catalogo = str(e)
+                                st.session_state["erro_catalogo_parametros"] = erro_persistencia_catalogo
+                            except ValueError as e:
+                                erro_validacao_catalogo = str(e)
+                                st.error(erro_validacao_catalogo)
 
-                        brutos_atuais = st.session_state.dados_ia.get("_parametros_brutos", {})
-                        if isinstance(brutos_atuais, dict):
-                            brutos_atuais[nome_digitado] = novo_bruto
-                        elif isinstance(brutos_atuais, list):
-                            brutos_atuais.append({"parametro": nome_digitado, **novo_bruto})
-                        else:
-                            brutos_atuais = {nome_digitado: novo_bruto}
-                        st.session_state.dados_ia["_parametros_brutos"] = brutos_atuais
-                        st.session_state.dados_ia["_duplicidades_parametros"] = detectar_duplicidades_parametros(brutos_atuais)
-                        st.session_state.pop("pendente_salvar", None)
-                        st.session_state["_limpar_form_param_manual"] = True
-                        st.toast(f"Parâmetro '{nome_pad}' adicionado ao documento.", icon="✅")
-                        st.rerun()
+                        if not erro_validacao_catalogo:
+                            if not unidade_digitada:
+                                unidade_digitada = _CATALOGO_UNIDADES_ATIVO.get(_chave_param(nome_pad), "")
+                            novo_bruto = {"valor": valor_digitado,
+                                          "unidade": unidade_digitada,
+                                          "ref_min": ref_min_digitada,
+                                          "ref_max": ref_max_digitada}
+                            parametros_existentes[nome_pad] = novo_bruto
+                            st.session_state.dados_ia["parametros"] = parametros_existentes
+    
+                            brutos_atuais = st.session_state.dados_ia.get("_parametros_brutos", {})
+                            if isinstance(brutos_atuais, dict):
+                                brutos_atuais[nome_digitado] = novo_bruto
+                            elif isinstance(brutos_atuais, list):
+                                brutos_atuais.append({"parametro": nome_digitado, **novo_bruto})
+                            else:
+                                brutos_atuais = {nome_digitado: novo_bruto}
+                            st.session_state.dados_ia["_parametros_brutos"] = brutos_atuais
+                            st.session_state.dados_ia["_duplicidades_parametros"] = detectar_duplicidades_parametros(brutos_atuais)
+                            st.session_state.pop("pendente_salvar", None)
+                            st.session_state["_limpar_form_param_manual"] = True
+                            if erro_persistencia_catalogo:
+                                st.warning("O resultado foi incluído neste documento, mas não foi salvo no cadastro permanente. "
+                                           "Execute o SQL mostrado acima para ativar a reutilização futura.")
+                                st.toast(f"Parâmetro '{nome_pad}' adicionado ao documento.", icon="✅")
+                            elif guardou_no_catalogo:
+                                st.toast(f"Parâmetro '{nome_pad}' adicionado ao documento e ao cadastro permanente.", icon="✅")
+                            else:
+                                st.toast(f"Parâmetro '{nome_pad}' adicionado somente a este documento.", icon="✅")
+                            st.rerun()
+            with st.expander("📚 Parâmetros personalizados já cadastrados", expanded=False):
+                catalogo_pet = carregar_catalogo_parametros(nome_paciente)
+                if catalogo_pet:
+                    df_catalogo = pd.DataFrame([
+                        {"Nome oficial": x.get("nome_padrao", ""),
+                         "Abreviações": ", ".join(x.get("aliases") or []),
+                         "Unidade padrão": x.get("unidade_padrao", ""),
+                         "Grupo": x.get("grupo", "Outros")}
+                        for x in catalogo_pet
+                    ])
+                    st.dataframe(df_catalogo, hide_index=True, use_container_width=True)
+                    nomes_catalogo = [str(x.get("nome_padrao")) for x in catalogo_pet if x.get("nome_padrao")]
+                    if nomes_catalogo:
+                        remover_nome = st.selectbox("Remover definição do catálogo", nomes_catalogo,
+                                                    key="remover_parametro_catalogo")
+                        if st.button("🗑️ Remover do cadastro permanente", key="btn_remover_param_catalogo"):
+                            ok, erro = remover_parametro_personalizado(remover_nome, nome_paciente)
+                            if ok:
+                                st.session_state.pop("remover_parametro_catalogo", None)
+                                st.toast("Definição removida. Os resultados antigos foram preservados.", icon="✅")
+                                st.rerun()
+                            else:
+                                st.error(f"Não foi possível remover: {erro}")
+                else:
+                    st.caption("Nenhum parâmetro personalizado cadastrado para este paciente ainda.")
 
             with st.form("form_confirmacao"):
                 col_data, col_tipo = st.columns(2)
@@ -2954,6 +3313,7 @@ with tab4:
     else:
         idx_dash = pacientes_dash.index(nome_perfil) if nome_perfil in pacientes_dash else 0
         paciente_dash_sel = st.selectbox("🐶 Selecione o Paciente:", pacientes_dash, index=idx_dash, key="dash_paciente")
+        configurar_catalogo_parametros(carregar_catalogo_parametros(paciente_dash_sel))
 
         especie_dash = detectar_especie(raca_input)
         nome_especie = "gatos" if especie_dash == "gato" else "cães"
@@ -3460,6 +3820,7 @@ with tab8:
         else:
             idx_lit = pacientes_lit.index(nome_perfil) if nome_perfil in pacientes_lit else 0
             paciente_lit = st.selectbox("🐾 Paciente", pacientes_lit, index=idx_lit, key="lit_paciente")
+            configurar_catalogo_parametros(carregar_catalogo_parametros(paciente_lit))
             especie_lit = detectar_especie(raca_input)
             df_p_lit = df_lit_raw[df_lit_raw["paciente"].astype(str).str.strip() == paciente_lit].copy()
             df_ex_lit = montar_df_exames(df_p_lit, especie_lit)
@@ -3572,6 +3933,11 @@ with tab8:
                 analise_salva = st.session_state.get(chave_lit + "_analise")
                 if artigos_salvos:
                     st.markdown("#### 📚 Publicações encontradas")
+                    fontes_api_lit = sorted({str(a.get("_fonte_api")) for a in artigos_salvos if a.get("_fonte_api")})
+                    if fontes_api_lit:
+                        st.caption("Fonte de recuperação: " + " + ".join(fontes_api_lit))
+                    if any("PubMed" in str(a.get("_fonte_api", "")) for a in artigos_salvos):
+                        st.info("O Europe PMC não estava disponível ou não retornou resultados; os artigos foram recuperados pela API de reserva do PubMed.")
                     for i, art in enumerate(artigos_salvos, start=1):
                         with st.expander(f"[{i}] {art.get('titulo', 'Artigo sem título')} ({art.get('ano') or 's.d.'})"):
                             meta = " · ".join(x for x in [art.get("autores", ""), art.get("revista", ""), art.get("ano", "")] if x)
