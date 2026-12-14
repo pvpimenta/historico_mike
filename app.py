@@ -2639,7 +2639,7 @@ with tab4:
                               ("🫁 Frequência respiratória", ["Frequência Respiratória"], "mpm")]
                     blocos = [b for b in blocos if any((df_ex_completo["parametro"] == n).any() for n in b[1])]
                     if blocos:
-                        st.markdown("#### 💓 Acompanhamento (valores reais)")
+                        st.markdown("#### 💓 Acompanhamento")
                         for titulo_b, nomes_b, unid_b in blocos:
                             st.markdown(f"**{titulo_b} ({unid_b})**")
                             st.plotly_chart(construir_fig_serie(df_ex_completo, nomes_b, unid_b), use_container_width=True)
