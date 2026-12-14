@@ -10,6 +10,8 @@ import time
 import json
 import datetime
 import urllib.parse
+import urllib.request
+import urllib.error
 import base64
 from io import BytesIO
 from supabase import create_client, Client
@@ -33,7 +35,7 @@ try:
 except ImportError:
     FPDF_DISPONIVEL = False
 
-st.set_page_config(page_title="Relatório do Pet", page_icon="🐕", layout="centered")
+st.set_page_config(page_title="Relatório do Pet", page_icon="🐕", layout="wide")
 
 # ==========================================
 # DATAS: PADRÃO BRASILEIRO (DD/MM/AAAA)
@@ -610,7 +612,9 @@ def _como_dict(params):
                 continue
             nome = next((item[k] for k in _CHAVES_NOME_PARAM if item.get(k)), None)
             if nome:
-                convertido[str(nome)] = {k: v for k, v in item.items() if k not in _CHAVES_NOME_PARAM}
+                # Mantém a primeira ocorrência exata; a função de validação separada
+                # informa ao utilizador quando a lista contém o mesmo nome mais de uma vez.
+                convertido.setdefault(str(nome), {k: v for k, v in item.items() if k not in _CHAVES_NOME_PARAM})
         params = convertido
     return params if isinstance(params, dict) else {}
 
@@ -814,16 +818,69 @@ def extrair_valor_param(bruto):
                 para_numero(bruto.get("ref_min")), para_numero(bruto.get("ref_max")))
     return para_numero(bruto), "", None, None
 
+def _iterar_parametros(params):
+    """Itera parâmetros sem descartar repetições quando a origem é uma lista ou JSON."""
+    if isinstance(params, str):
+        try:
+            params = json.loads(params)
+        except Exception:
+            return
+    if isinstance(params, list):
+        for item in params:
+            if not isinstance(item, dict):
+                continue
+            nome = next((item.get(k) for k in _CHAVES_NOME_PARAM if item.get(k)), None)
+            if nome:
+                bruto = {k: v for k, v in item.items() if k not in _CHAVES_NOME_PARAM}
+                yield str(nome), bruto
+    elif isinstance(params, dict):
+        yield from params.items()
+
+
+def detectar_duplicidades_parametros(params):
+    """Identifica nomes diferentes que representam o mesmo parâmetro no mesmo documento.
+
+    Ex.: HGB + Hemoglobina; Creatinina + creatinina; peso_kg + Peso.
+    A comparação considera o nome padronizado, sem acentos e sem diferença de maiúsculas.
+    """
+    vistos, duplicados = {}, []
+    for nome, bruto in _iterar_parametros(params):
+        valor, _, _, _ = extrair_valor_param(bruto)
+        if valor is None:
+            continue
+        nome_pad = normalizar_nome_parametro(nome)
+        if motivo_parametro_ignorado(nome_pad):
+            continue
+        chave = _chave_param(nome_pad)
+        if chave in vistos:
+            duplicados.append({
+                "Nome encontrado": str(nome),
+                "Já encontrado como": vistos[chave],
+                "Parâmetro padronizado": nome_pad,
+            })
+        else:
+            vistos[chave] = str(nome)
+    return duplicados
+
+
 def normalizar_parametros(params):
-    """Padroniza nomes e números do que a IA (ou o utilizador) devolveu."""
-    saida = {}
-    for nome, bruto in _como_dict(params).items():
+    """Padroniza nomes e números. Em colisões, conserva a primeira ocorrência.
+
+    A interface verifica as colisões antes de salvar; aqui não sobrescrevemos
+    silenciosamente o primeiro valor, inclusive quando a IA devolve uma lista.
+    """
+    saida, vistos = {}, set()
+    for nome, bruto in _iterar_parametros(params):
         valor, unid, rmin, rmax = extrair_valor_param(bruto)
         if valor is None:
             continue
         nome_pad = normalizar_nome_parametro(nome)
-        if motivo_parametro_ignorado(nome_pad):          # idade, nº de aferições... não são medidas clínicas
+        if motivo_parametro_ignorado(nome_pad):
             continue
+        chave = _chave_param(nome_pad)
+        if chave in vistos:
+            continue
+        vistos.add(chave)
         saida[nome_pad] = {"valor": valor, "unidade": unid, "ref_min": rmin, "ref_max": rmax}
     return saida
 
@@ -1061,26 +1118,54 @@ def doses_do_dia(trat, dia):
             saida.append((t["medicamento"], n))
     return saida
 
-def buscar_duplicados(df_hist, paciente, data, tipo, parametros, resumo, limiar_resumo=0.85, limiar_valores=0.8):
-    """Registros JÁ salvos que parecem ser o mesmo documento: mesmo paciente, data e tipo, e
-    mesmos valores numéricos (ou, sem valores, um resumo quase igual)."""
+def buscar_duplicados(df_hist, paciente, data, tipo, parametros, resumo,
+                      limiar_resumo=0.85, limiar_valores=0.8, medico=""):
+    """Procura possíveis cópias do mesmo documento, sem confundir unidades ou clínicas.
+
+    A função apenas sinaliza possíveis duplicatas: o utilizador ainda pode confirmar
+    que são duas medições/documentos legítimos feitos no mesmo dia.
+    """
     if df_hist is None or df_hist.empty or "paciente" not in df_hist.columns:
         return []
     dia, chave_pac, chave_tipo = parse_data(data), _chave(paciente), _chave(tipo)
-    novos = {(n, round(v["valor"], 4)) for n, v in normalizar_parametros(parametros).items()}
+    chave_medico = _chave(medico)
+
+    def assinatura(params):
+        normalizados = normalizar_parametros(params)
+        return {
+            (_chave_param(nome), round(v["valor"], 4), _chave(v.get("unidade", "")))
+            for nome, v in normalizados.items()
+        }
+
+    novos = assinatura(parametros)
+    resumo_novo = _chave(resumo)[:800]
     achados = []
     for _, r in df_hist.iterrows():
-        if (_chave(_s(r.get("paciente"))) != chave_pac or parse_data(r.get("data")) != dia
+        if (_chave(_s(r.get("paciente"))) != chave_pac
+                or parse_data(r.get("data")) != dia
                 or _chave(_s(r.get("tipo_documento"))) != chave_tipo):
             continue
-        velhos = {(n, round(v["valor"], 4)) for n, v in normalizar_parametros(r.get("parametros")).items()}
+
+        # Quando ambos os documentos informam clínica/médico e são diferentes,
+        # não os classificamos como duplicados automaticamente.
+        medico_antigo = _chave(_s(r.get("medico")))
+        if chave_medico and medico_antigo and chave_medico != medico_antigo:
+            continue
+
+        velhos = assinatura(r.get("parametros"))
         if novos and velhos:
-            sim, motivo, minimo = len(novos & velhos) / len(novos | velhos), "mesmos valores", limiar_valores
+            sim = len(novos & velhos) / len(novos | velhos)
+            motivo, minimo = "mesmos parâmetros, valores e unidades", limiar_valores
         else:
-            sim = difflib.SequenceMatcher(None, _chave(resumo)[:800], _chave(_s(r.get("resumo")))[:800]).ratio()
+            resumo_antigo = _chave(_s(r.get("resumo")))[:800]
+            # Dois resumos vazios não constituem evidência de duplicidade.
+            sim = (difflib.SequenceMatcher(None, resumo_novo, resumo_antigo).ratio()
+                   if resumo_novo and resumo_antigo else 0.0)
             motivo, minimo = "resumo quase igual", limiar_resumo
+
         if sim >= minimo:
-            achados.append({"ID": r.get("id"), "Data": formatar_data_br(r.get("data")), "Tipo": _s(r.get("tipo_documento")),
+            achados.append({"ID": r.get("id"), "Data": formatar_data_br(r.get("data")),
+                            "Tipo": _s(r.get("tipo_documento")),
                             "Semelhança": f"{sim:.0%}", "Motivo": motivo})
     return achados
 
@@ -1134,6 +1219,33 @@ def _texto_documento(r, tipo):
         partes.append(medico)
     return " · ".join(partes) + (f" (#{_s(r.get('id'))})" if _s(r.get("id")) else "")
 
+def _inferir_unidade_parametro(nome_original, unidade, nome_pad):
+    """Recupera unidades explícitas embutidas em chaves antigas (ex.: creatinina_urinaria_mg_dl)."""
+    u = re.sub(r"\s+", "", str(unidade or "")).lower()
+    mapa = {
+        "mg/dl": "mg/dL", "mgdl": "mg/dL", "g/dl": "g/dL", "gdl": "g/dL",
+        "mmhg": "mmHg", "kg": "kg", "ml": "mL", "ui/l": "UI/L", "u/l": "U/L",
+        "µl": "µL", "ul": "µL", "mm³": "mm³", "fl": "fL", "pg": "pg",
+    }
+    if u:
+        return mapa.get(u, str(unidade).strip())
+    chave = _chave_param(nome_original)
+    if "mg dl" in chave:
+        return "mg/dL"
+    if "g dl" in chave:
+        return "g/dL"
+    if "peso kg" in chave or chave.endswith(" kg"):
+        return "kg"
+    if "volume ml" in chave:
+        return "mL"
+    if "mmhg" in chave:
+        return "mmHg"
+    if nome_pad in _UNIDADE_PADRAO:
+        return _UNIDADE_PADRAO[nome_pad]
+    padrao = REFERENCIAS_PADRAO.get(nome_pad)
+    return padrao.get("unidade", "") if padrao else ""
+
+
 def montar_df_exames(df_hist, especie="cao"):
     """Tabela longa (uma linha por data x parâmetro) com referência já resolvida."""
     vazio = pd.DataFrame(columns=_COLUNAS_EXAMES)
@@ -1169,6 +1281,7 @@ def montar_df_exames(df_hist, especie="cao"):
             nome_pad = normalizar_nome_parametro(nome)
             if motivo_parametro_ignorado(nome_pad, tipo):
                 continue
+            unid = _inferir_unidade_parametro(nome, unid, nome_pad)
             valor, unid, fator = _ajustar_escala(nome_pad, valor, unid)
             if fator != 1:                              # a faixa do laudo acompanha a mudança de escala
                 rmin = rmin * fator if rmin is not None and abs(rmin) < 1000 else rmin
@@ -1189,7 +1302,22 @@ def montar_df_exames(df_hist, especie="cao"):
     df = pd.DataFrame(linhas)
     for c in ("ref_min", "ref_max"):
         df[c] = pd.to_numeric(df[c], errors="coerce")
-    df = df.sort_values("data", kind="stable").drop_duplicates(subset=["data", "parametro"], keep="last").reset_index(drop=True)
+    # Preserva medições distintas feitas no mesmo dia. A versão anterior descartava
+    # silenciosamente todas, exceto a última, o que ocultava aferições repetidas.
+    # Duplicatas dentro do mesmo registro continuam sendo removidas.
+    df = df.sort_values("data", kind="stable")
+    if "registro_id" in df.columns:
+        df = df.drop_duplicates(subset=["registro_id", "parametro"], keep="last")
+    # Não junta, por exemplo, g/dL com mg/dL na mesma curva. Séries com unidade
+    # ausente também ficam separadas quando existem observações com unidade conhecida.
+    for nome_base, grupo_unidades in df.groupby("parametro", sort=False):
+        unidades = {str(x).strip() for x in grupo_unidades["unidade"] if str(x).strip()}
+        tem_sem_unidade = grupo_unidades["unidade"].fillna("").astype(str).str.strip().eq("").any()
+        if len(unidades) > 1 or (len(unidades) == 1 and tem_sem_unidade):
+            for idx_u, linha_u in grupo_unidades.iterrows():
+                sufixo_u = str(linha_u["unidade"]).strip() or "unidade não informada"
+                df.at[idx_u, "parametro"] = f"{nome_base} [{sufixo_u}]"
+    df = df.reset_index(drop=True)
 
     refs = {}
     for p, g in df.groupby("parametro"):
@@ -1406,8 +1534,14 @@ def analisar_tendencias(df_ex, hoje=None, limiar_pct=5.0):
     """Uma linha por parâmetro: variação, tendência, evolução frente à faixa, % dentro da faixa e atualidade."""
     hoje = hoje or _hoje_br()
     linhas = []
-    for p, g in df_ex.groupby("parametro"):
-        g = g.sort_values("data")
+    for p, g_bruto in df_ex.groupby("parametro"):
+        g_bruto = g_bruto.sort_values("data", kind="stable")
+        # Uma mediana por dia para calcular tendência; as observações originais
+        # continuam preservadas no gráfico individual e na tabela de medições.
+        g = (g_bruto.groupby("data", as_index=False, sort=True)
+             .agg(valor=("valor", "median"), unidade=("unidade", "last"),
+                  grupo=("grupo", "last"), ref_min=("ref_min", "last"),
+                  ref_max=("ref_max", "last")))
         n = len(g)
         vals = [float(v) for v in g["valor"]]
         v0, v1 = vals[0], vals[-1]
@@ -1475,8 +1609,16 @@ def alertas_dashboard(tend, dias_desatualizado=120):
 
 def comparar_datas(df_ex, d_a, d_b):
     """Compara os parâmetros medidos nas duas datas. Devolve (DataFrame, só_em_A, só_em_B)."""
-    a = df_ex[df_ex["data"] == pd.Timestamp(d_a)].drop_duplicates("parametro", keep="last").set_index("parametro")
-    b = df_ex[df_ex["data"] == pd.Timestamp(d_b)].drop_duplicates("parametro", keep="last").set_index("parametro")
+    def _resumo_dia(data_ref):
+        dia = df_ex[df_ex["data"] == pd.Timestamp(data_ref)]
+        if dia.empty:
+            return pd.DataFrame(columns=["valor", "grupo", "unidade", "ref_min", "ref_max"]).rename_axis("parametro")
+        return (dia.groupby("parametro", as_index=True)
+                .agg(valor=("valor", "median"), grupo=("grupo", "last"),
+                     unidade=("unidade", "last"), ref_min=("ref_min", "last"),
+                     ref_max=("ref_max", "last")))
+    a = _resumo_dia(d_a)
+    b = _resumo_dia(d_b)
     linhas = []
     for p in sorted(set(a.index) & set(b.index)):
         va, vb = float(a.loc[p, "valor"]), float(b.loc[p, "valor"])
@@ -1643,6 +1785,147 @@ def construir_fig_parametro(g, unid, rmin, rmax, tendencia=False, media_movel=Fa
     return fig
 
 # ==========================================
+# LITERATURA CIENTÍFICA: EUROPE PMC + SÍNTESE COM IA (RAG)
+# ==========================================
+# A API recupera publicações e resumos. Ela NÃO diagnostica nem decide se um animal
+# tem uma doença. A IA apenas organiza hipóteses sustentadas pelas fontes recuperadas.
+_TERMOS_LITERATURA_VET = {
+    "Albumina": "hypoalbuminemia OR hyperalbuminemia OR serum albumin",
+    "Globulina": "hyperglobulinemia OR hypergammaglobulinemia OR serum globulin",
+    "Proteínas Totais": "hyperproteinemia OR hypoproteinemia OR total serum protein",
+    "Proteínas Totais Plasmáticas": "plasma total protein hyperproteinemia hypoproteinemia",
+    "Relação Albumina/Globulina": "albumin globulin ratio OR A:G ratio",
+    "Creatinina": "serum creatinine azotemia renal function",
+    "Ureia": "blood urea nitrogen urea azotemia",
+    "SDMA": "symmetric dimethylarginine SDMA kidney function",
+    "Fósforo": "hyperphosphatemia hypophosphatemia phosphorus kidney disease",
+    "Relação Proteína/Creatinina Urinária": "urine protein creatinine ratio proteinuria UPC",
+    "Proteína Urinária": "proteinuria urine protein dogs cats",
+    "Creatinina Urinária": "urine creatinine protein creatinine ratio",
+    "Densidade Urinária": "urine specific gravity renal concentrating ability",
+    "Pressão Arterial Sistólica": "systemic arterial hypertension systolic blood pressure",
+    "Pressão Arterial Média": "systemic arterial hypertension mean arterial pressure",
+    "Pressão Arterial Máxima": "systemic arterial hypertension systolic blood pressure",
+    "Pressão Arterial Mínima": "diastolic blood pressure veterinary",
+    "Hemácias": "erythrocyte count anemia erythrocytosis",
+    "Hemoglobina": "hemoglobin anemia erythrocytosis",
+    "Hematócrito": "hematocrit anemia erythrocytosis",
+    "Leucócitos": "leukocytosis leukopenia leukogram",
+    "Neutrófilos": "neutrophilia neutropenia leukogram",
+    "Linfócitos": "lymphocytosis lymphopenia leukogram",
+    "Plaquetas": "thrombocytopenia thrombocytosis platelet count",
+    "ALT (TGP)": "alanine aminotransferase ALT liver enzyme",
+    "Fosfatase Alcalina": "alkaline phosphatase ALP liver enzyme",
+    "Bilirrubina Total": "hyperbilirubinemia bilirubin liver disease",
+    "Glicose": "hyperglycemia hypoglycemia glucose",
+    "Cálcio": "hypercalcemia hypocalcemia calcium",
+    "Potássio": "hyperkalemia hypokalemia potassium",
+    "Sódio": "hypernatremia hyponatremia sodium",
+}
+
+
+def termos_busca_veterinaria(parametro, situacao, especie):
+    nome_base = re.sub(r"\s+\[[^]]+\]$", "", str(parametro)).strip()
+    base = _TERMOS_LITERATURA_VET.get(nome_base, nome_base)
+    direcao = "increased elevated high" if situacao == "acima" else (
+        "decreased low" if situacao == "abaixo" else "clinical significance interpretation")
+    taxon = "cat OR feline" if especie == "gato" else "dog OR canine"
+    return f"({base}) AND ({direcao}) AND ({taxon})"
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def buscar_artigos_europepmc(consulta, limite=6):
+    """Busca artigos na API pública Europe PMC e devolve metadados + resumo + URL."""
+    endpoint = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+    params = urllib.parse.urlencode({
+        "query": consulta,
+        "format": "json",
+        "pageSize": min(max(int(limite), 1), 8),
+        "resultType": "core",
+    })
+    req = urllib.request.Request(
+        f"{endpoint}?{params}",
+        headers={"User-Agent": "RelatorioPet/2.0 (veterinary literature search)"},
+    )
+    with urllib.request.urlopen(req, timeout=20) as resposta:
+        payload = json.loads(resposta.read().decode("utf-8"))
+
+    artigos = []
+    for item in payload.get("resultList", {}).get("result", []):
+        titulo = re.sub(r"\s+", " ", str(item.get("title") or "")).strip()
+        if not titulo:
+            continue
+        resumo = re.sub(r"<[^>]*>", " ", str(item.get("abstractText") or ""))
+        resumo = re.sub(r"\s+", " ", resumo).strip()
+        pmid = str(item.get("pmid") or "").strip()
+        pmcid = str(item.get("pmcid") or "").strip()
+        doi = str(item.get("doi") or "").strip()
+        if doi:
+            url_artigo = "https://doi.org/" + doi
+        elif pmid:
+            url_artigo = f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/"
+        elif pmcid:
+            url_artigo = f"https://europepmc.org/articles/{pmcid}"
+        else:
+            url_artigo = "https://europepmc.org/search?query=" + urllib.parse.quote(titulo)
+        artigos.append({
+            "titulo": titulo,
+            "ano": str(item.get("pubYear") or item.get("firstPublicationDate") or "")[:4],
+            "autores": str(item.get("authorString") or ""),
+            "revista": str(item.get("journalTitle") or ""),
+            "doi": doi,
+            "pmid": pmid,
+            "pmcid": pmcid,
+            "resumo": resumo[:4500],
+            "url": url_artigo,
+            "acesso_aberto": str(item.get("isOpenAccess") or "N").upper() == "Y",
+        })
+    return artigos
+
+
+def gerar_sintese_causas_literatura(especie, parametro, situacao, historico, tendencia, artigos):
+    """Solicita síntese estritamente baseada nos artigos recuperados, sem concluir diagnóstico."""
+    fontes = []
+    for i, a in enumerate(artigos, start=1):
+        if not a.get("resumo"):
+            continue  # título sem resumo não é evidência suficiente para atribuir causas
+        fontes.append({
+            "id": i, "titulo": a.get("titulo"), "ano": a.get("ano"),
+            "revista": a.get("revista"), "resumo": a.get("resumo", "")[:3000],
+        })
+    prompt = f"""Você é um assistente de apoio à leitura de exames veterinários. Não é o médico-veterinário.
+Analise SOMENTE o parâmetro selecionado e as publicações fornecidas. Não faça diagnóstico, não prescreva
+tratamentos e não invente referências. Diferencie associação descrita em literatura de hipótese possível.
+Se os artigos não sustentarem uma causa, diga que a evidência recuperada é insuficiente.
+Considere espécie, unidades, referência do laboratório, quantidade de medições e evolução temporal.
+Uma medição isolada não demonstra doença. Não extrapole intervalos de referência entre laboratórios.
+
+ESPÉCIE: {especie}
+PARÂMETRO: {parametro}
+SITUAÇÃO DE REFERÊNCIA: {situacao}
+HISTÓRICO DO PARÂMETRO (dados anonimizados):
+{json.dumps(historico, ensure_ascii=False)}
+RESUMO DA TENDÊNCIA:
+{json.dumps(tendencia, ensure_ascii=False)}
+PUBLICAÇÕES RECUPERADAS (cite somente pelos IDs numéricos):
+{json.dumps(fontes, ensure_ascii=False)}
+
+Retorne JSON válido com esta estrutura:
+{{
+  "interpretacao": "síntese curta e cautelosa do padrão observado",
+  "possiveis_causas": [
+    {{"causa":"nome", "relacao_com_o_parametro":"explicação fisiológica", "evidencia":"mais consistente|moderada|limitada|insuficiente", "fontes":[1], "o_que_diferenciar":"dados clínicos ou exames que ajudam o veterinário a distinguir a hipótese"}}
+  ],
+  "contextos_que_podem_influenciar": ["fatores pré-analíticos, medicamentos ou condições fisiológicas pertinentes"],
+  "dados_que_faltam": ["informações que impedem interpretar o resultado com segurança"],
+  "pontos_para_discutir_com_o_veterinario": ["perguntas ou exames complementares que o profissional pode considerar"],
+  "limites_da_analise": "o que não pode ser concluído com os dados disponíveis"
+}}
+"""
+    return executar_ia_com_fallback(prompt, json_mode=True, usar_cache=False)
+
+
+# ==========================================
 # PROMPTS (um único pedido à IA por documento / rótulo)
 # ==========================================
 PROMPT_EXTRACAO_EXAME = """Você é um assistente veterinário. Leia o documento médico veterinário descrito abaixo.
@@ -1748,6 +2031,10 @@ def ler_exame_com_ia(arquivo, imagem, usar_visao=True):
 
     if not isinstance(dados, dict):
         raise ValueError("A IA devolveu um formato inesperado. Tente novamente.")
+    # Mantém a resposta bruta para que a interface possa mostrar e resolver
+    # colisões como HGB + Hemoglobina antes de qualquer gravação.
+    dados["_parametros_brutos"] = copy.deepcopy(dados.get("parametros", {}))
+    dados["_duplicidades_parametros"] = detectar_duplicidades_parametros(dados["_parametros_brutos"])
     dados["parametros"] = normalizar_parametros(dados.get("parametros", {}))
     dados["itens"] = normalizar_itens(dados.get("itens"))
     dados["_origem"], dados["_avisos"] = origem, avisos
@@ -2159,14 +2446,15 @@ if st.session_state.get("admin_ok") and st.session_state.get("debug_aberto"):
 
 st.markdown("---")
 
-tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
     "📝 Adicionar Registo",
     "🗂️ Histórico",
     "⏰ Lembretes",
     "📊 Dashboard",
     "🩺 Consultas",
     "💊 Medicamentos",
-    "🥩 Nutrição"
+    "🥩 Nutrição",
+    "🧬 Possíveis causas"
 ])
 
 # ==========================================
@@ -2213,6 +2501,12 @@ with tab1:
 
             dados = st.session_state.dados_ia
 
+            colisoes_ia = dados.get("_duplicidades_parametros", [])
+            if colisoes_ia:
+                st.warning("A leitura encontrou nomes diferentes para um mesmo parâmetro. "
+                           "Confira a lista e remova/corrija a repetição no JSON antes de guardar.")
+                st.dataframe(pd.DataFrame(colisoes_ia), hide_index=True, use_container_width=True)
+
             for av in dados.get("_avisos", []):
                 st.warning(av)
             if dados.get("_origem"):
@@ -2250,6 +2544,84 @@ with tab1:
 
             data_padrao = parse_data(dados.get("data", "")) or datetime.date.today()
 
+            # Limpa os campos do formulário auxiliar no rerun seguinte à inclusão.
+            if st.session_state.pop("_limpar_form_param_manual", False):
+                for _k in ("novo_param_nome", "novo_param_valor", "novo_param_unidade",
+                           "novo_param_ref_min", "novo_param_ref_max"):
+                    st.session_state.pop(_k, None)
+
+            with st.expander("➕ Adicionar parâmetro que a IA não reconheceu", expanded=False):
+                st.caption("Cadastre aqui um resultado que aparece no laudo, mas não foi identificado pela IA. "
+                           "O parâmetro será salvo junto com este documento e aparecerá nos gráficos (grupo Outros, "
+                           "até receber uma classificação específica). Para Peso, use o campo próprio abaixo.")
+                with st.form("form_parametro_manual"):
+                    _c_nome, _c_valor = st.columns([2, 1])
+                    with _c_nome:
+                        novo_param_nome = st.text_input("Nome do parâmetro", key="novo_param_nome",
+                                                        placeholder="Ex.: Proteína C reativa")
+                    with _c_valor:
+                        novo_param_valor_txt = st.text_input("Resultado numérico", key="novo_param_valor",
+                                                             placeholder="Ex.: 12,5")
+                    _c_unid, _c_min, _c_max = st.columns([1.2, 1, 1])
+                    with _c_unid:
+                        novo_param_unidade = st.text_input("Unidade", key="novo_param_unidade",
+                                                           placeholder="Ex.: mg/L")
+                    with _c_min:
+                        novo_param_ref_min_txt = st.text_input("Referência mínima (opcional)",
+                                                               key="novo_param_ref_min", placeholder="Ex.: 0")
+                    with _c_max:
+                        novo_param_ref_max_txt = st.text_input("Referência máxima (opcional)",
+                                                               key="novo_param_ref_max", placeholder="Ex.: 10")
+                    adicionar_param = st.form_submit_button("➕ Adicionar ao documento", use_container_width=True)
+
+                if adicionar_param:
+                    nome_digitado = novo_param_nome.strip()
+                    nome_pad = normalizar_nome_parametro(nome_digitado) if nome_digitado else ""
+                    valor_digitado = para_numero(novo_param_valor_txt)
+                    ref_min_digitada = para_numero(novo_param_ref_min_txt) if novo_param_ref_min_txt.strip() else None
+                    ref_max_digitada = para_numero(novo_param_ref_max_txt) if novo_param_ref_max_txt.strip() else None
+                    parametros_existentes = normalizar_parametros(dados.get("parametros", {}))
+                    chaves_existentes = {_chave_param(n) for n in parametros_existentes}
+
+                    if not nome_digitado:
+                        st.error("Informe o nome do parâmetro.")
+                    elif nome_pad == "Peso":
+                        st.error("O Peso já tem um campo próprio. Informe-o em Peso (kg), abaixo.")
+                    elif _chave_param(nome_pad) in chaves_existentes:
+                        st.error(f"O parâmetro '{nome_pad}' já está neste documento. "
+                                 "Edite o JSON existente para corrigir o valor, em vez de criar uma segunda entrada.")
+                    elif valor_digitado is None:
+                        st.error("Informe um resultado numérico válido. Pode usar vírgula decimal, por exemplo 12,5.")
+                    elif bool(novo_param_ref_min_txt.strip()) != bool(novo_param_ref_max_txt.strip()):
+                        st.error("Preencha as duas referências (mínima e máxima) ou deixe ambas vazias.")
+                    elif (novo_param_ref_min_txt.strip() and
+                          (ref_min_digitada is None or ref_max_digitada is None or
+                           ref_max_digitada <= ref_min_digitada)):
+                        st.error("A faixa de referência é inválida: o máximo deve ser maior que o mínimo.")
+                    elif motivo_parametro_ignorado(nome_pad):
+                        st.error("Esse campo não é uma medida clínica e não será incluído nos gráficos.")
+                    else:
+                        novo_bruto = {"valor": valor_digitado,
+                                      "unidade": novo_param_unidade.strip(),
+                                      "ref_min": ref_min_digitada,
+                                      "ref_max": ref_max_digitada}
+                        parametros_existentes[nome_pad] = novo_bruto
+                        st.session_state.dados_ia["parametros"] = parametros_existentes
+
+                        brutos_atuais = st.session_state.dados_ia.get("_parametros_brutos", {})
+                        if isinstance(brutos_atuais, dict):
+                            brutos_atuais[nome_digitado] = novo_bruto
+                        elif isinstance(brutos_atuais, list):
+                            brutos_atuais.append({"parametro": nome_digitado, **novo_bruto})
+                        else:
+                            brutos_atuais = {nome_digitado: novo_bruto}
+                        st.session_state.dados_ia["_parametros_brutos"] = brutos_atuais
+                        st.session_state.dados_ia["_duplicidades_parametros"] = detectar_duplicidades_parametros(brutos_atuais)
+                        st.session_state.pop("pendente_salvar", None)
+                        st.session_state["_limpar_form_param_manual"] = True
+                        st.toast(f"Parâmetro '{nome_pad}' adicionado ao documento.", icon="✅")
+                        st.rerun()
+
             with st.form("form_confirmacao"):
                 col_data, col_tipo = st.columns(2)
                 with col_data:
@@ -2267,8 +2639,32 @@ with tab1:
                     "⚖️ Peso (kg)", min_value=0.0, max_value=300.0, value=float(peso_inicial or 0.0),
                     step=0.1, format="%.3f",
                     help="Peso do animal que consta no cabeçalho. Deixe 0 se o documento não trouxer o peso.")
-                parametros_str = json.dumps(parametros_extraidos, ensure_ascii=False, indent=2)
-                parametros_finais_txt = st.text_area("📊 Parâmetros Numéricos (JSON)", value=parametros_str, help="Corrija se a IA errou algum número.")
+
+                # Mostra o JSON bruto para que o utilizador possa corrigir colisões
+                # (ex.: HGB e Hemoglobina) sem perder a segunda entrada.
+                parametros_para_editar = dados.get("_parametros_brutos", parametros_extraidos)
+                # O Peso normalmente fica no campo próprio. Se a IA encontrar duas
+                # grafias de Peso, porém, mantemos as entradas no JSON para que a
+                # validação permita ao utilizador identificar e corrigir a colisão.
+                tem_colisao_peso = any(
+                    x.get("Parâmetro padronizado") == "Peso"
+                    for x in dados.get("_duplicidades_parametros", [])
+                )
+                if not tem_colisao_peso and isinstance(parametros_para_editar, dict):
+                    parametros_para_editar = {
+                        k: v for k, v in parametros_para_editar.items()
+                        if normalizar_nome_parametro(k) != "Peso"
+                    }
+                elif not tem_colisao_peso and isinstance(parametros_para_editar, list):
+                    parametros_para_editar = [
+                        item for item in parametros_para_editar
+                        if not isinstance(item, dict)
+                        or normalizar_nome_parametro(next((item.get(k) for k in _CHAVES_NOME_PARAM if item.get(k)), "")) != "Peso"
+                    ]
+                parametros_str = json.dumps(parametros_para_editar, ensure_ascii=False, indent=2)
+                parametros_finais_txt = st.text_area(
+                    "📊 Parâmetros Numéricos (JSON)", value=parametros_str,
+                    help="Corrija os valores ou remova nomes repetidos. Para incluir um exame novo, use o formulário 'Adicionar parâmetro' acima.")
                 with st.expander("🧾 Tratamento, achados e retornos (JSON)"):
                     itens_txt = st.text_area(
                         "Itens estruturados", value=json.dumps(dados.get("itens") or {}, ensure_ascii=False, indent=2),
@@ -2278,34 +2674,46 @@ with tab1:
 
                 if confirmar:
                     try:
-                        parametros_finais = normalizar_parametros(json.loads(parametros_finais_txt))
-                    except Exception:
+                        parametros_brutos_final = json.loads(parametros_finais_txt)
+                        colisoes_finais = detectar_duplicidades_parametros(parametros_brutos_final)
+                        if colisoes_finais:
+                            st.error("Não foi possível guardar: há parâmetros repetidos com nomes diferentes. "
+                                     "Remova a repetição no JSON e tente novamente.")
+                            st.dataframe(pd.DataFrame(colisoes_finais), hide_index=True, use_container_width=True)
+                            parametros_validos = False
+                            parametros_finais = {}
+                        else:
+                            parametros_finais = normalizar_parametros(parametros_brutos_final)
+                            parametros_validos = True
+                    except Exception as e:
+                        st.error(f"JSON dos parâmetros inválido. Corrija o campo antes de guardar. Detalhe: {e}")
+                        parametros_validos = False
                         parametros_finais = {}
-                        st.toast("JSON dos parâmetros inválido: registo guardado sem valores numéricos.", icon="⚠️")
 
-                    if peso_final and peso_final > 0:
-                        parametros_finais["Peso"] = {"valor": round(float(peso_final), 3), "unidade": "kg",
-                                                     "ref_min": None, "ref_max": None}
+                    if parametros_validos:
+                        if peso_final and peso_final > 0:
+                            parametros_finais["Peso"] = {"valor": round(float(peso_final), 3), "unidade": "kg",
+                                                         "ref_min": None, "ref_max": None}
 
-                    try:
-                        itens_finais = normalizar_itens(json.loads(itens_txt))
-                    except Exception:
-                        itens_finais = normalizar_itens(dados.get("itens"))
-                        st.toast("JSON dos itens inválido: usei a leitura original da IA.", icon="⚠️")
+                        try:
+                            itens_finais = normalizar_itens(json.loads(itens_txt))
+                        except Exception:
+                            itens_finais = normalizar_itens(dados.get("itens"))
+                            st.toast("JSON dos itens inválido: usei a leitura original da IA.", icon="⚠️")
 
-                    payload = dict(paciente=nome_paciente, data=str(data_final), medico=medico_final,
-                                   tipo_documento=tipo_final, resumo=resumo_final, parametros=parametros_finais,
-                                   itens=itens_finais)
-                    dups = buscar_duplicados(carregar_historico(), nome_paciente, str(data_final), tipo_final,
-                                             parametros_finais, resumo_final)
-                    if dups:                                # não grava ainda: o utilizador decide acima do formulário
-                        st.session_state.pendente_salvar = {"payload": payload, "dups": dups}
-                        st.rerun()
-                    elif salvar_registro(**payload):
-                        st.session_state.pop("pendente_salvar", None)
-                        st.session_state.dados_ia = None
-                        st.toast("Registo guardado com sucesso!", icon="🎉")
-                        st.rerun()
+                        payload = dict(paciente=nome_paciente, data=str(data_final), medico=medico_final,
+                                       tipo_documento=tipo_final, resumo=resumo_final, parametros=parametros_finais,
+                                       itens=itens_finais)
+                        dups = buscar_duplicados(carregar_historico(), nome_paciente, str(data_final), tipo_final,
+                                                 parametros_finais, resumo_final, medico=medico_final)
+                        if dups:                                # não grava ainda: o utilizador decide acima do formulário
+                            st.session_state.pendente_salvar = {"payload": payload, "dups": dups}
+                            st.rerun()
+                        elif salvar_registro(**payload):
+                            st.session_state.pop("pendente_salvar", None)
+                            st.session_state.dados_ia = None
+                            st.toast("Registo guardado com sucesso!", icon="🎉")
+                            st.rerun()
 
 # ==========================================
 # SEPARADOR 2: HISTÓRICO
@@ -2552,6 +2960,23 @@ with tab4:
         df_ex = montar_df_exames(
             df_dash_raw[df_dash_raw["paciente"].astype(str).str.strip() == paciente_dash_sel], especie_dash
         )
+
+        # Datas futuras em registros de exame costumam indicar erro de digitação/coleta.
+        # Não entram nas curvas até serem corrigidas no Histórico.
+        if not df_ex.empty:
+            hoje_ref_dash = _hoje_br()
+            mascara_futura = df_ex["data"].dt.date > hoje_ref_dash
+            n_futuras = int(mascara_futura.sum())
+            if n_futuras:
+                st.warning(f"{n_futuras} resultado(s) têm data futura em relação a {hoje_ref_dash.strftime(FORMATO_DATA_BR)}. Foram temporariamente excluídos das curvas; confira a data em Histórico → Editar.")
+                df_ex = df_ex.loc[~mascara_futura].copy()
+            repetidas_dia = df_ex.groupby(["data", "parametro"]).size()
+            n_grupos_repetidos = int((repetidas_dia > 1).sum())
+            if n_grupos_repetidos:
+                st.info(f"{n_grupos_repetidos} combinação(ões) de parâmetro/data têm mais de uma medição. Todas as leituras são preservadas; os cálculos de tendência usam a mediana de cada data para evitar contar várias aferições do mesmo dia como dias diferentes.")
+            series_curta = int((df_ex.groupby("parametro")["data"].nunique() < 2).sum())
+            if series_curta:
+                st.caption(f"ℹ️ {series_curta} parâmetro(s) têm apenas uma data de medição. Eles aparecem no painel, mas ainda não permitem avaliar evolução temporal.")
 
         df_pac_dash = df_dash_raw[df_dash_raw["paciente"].astype(str).str.strip() == paciente_dash_sel].copy()
         with st.expander("🔍 Conferir os últimos registros salvos (diagnóstico)"):
@@ -2986,10 +3411,11 @@ with tab4:
 
                     with tab_ia:
                         st.markdown(f"**O que significa o parâmetro '{param_sel}'?**")
+                        st.caption("Esta é uma explicação geral gerada por IA. Para hipóteses vinculadas a artigos científicos, use a aba independente **🧬 Possíveis causas**.")
                         expl_key = f"expl_{param_sel}"
                         if expl_key not in st.session_state:
                             if st.button("Gerar Explicação Médica (usa IA)", use_container_width=True, key=f"btn_expl_{param_sel}"):
-                                with st.spinner("A consultar literatura veterinária..."):
+                                with st.spinner("A gerar explicação geral..."):
                                     prompt_explica = (
                                         f"O utilizador está a ver o parâmetro sanguíneo/exame '{param_sel}' num dashboard veterinário. "
                                         "Explique de forma muito resumida (máximo 3 parágrafos curtos) o que é este parâmetro, "
@@ -3014,6 +3440,196 @@ with tab4:
                     data=tabela.to_csv(sep=";", decimal=",").encode("utf-8-sig"),
                     file_name=f"exames_{paciente_dash_sel}.csv", mime="text/csv", use_container_width=True,
                 )
+
+# ==========================================
+# SEPARADOR 8: POSSÍVEIS CAUSAS (LITERATURA CIENTÍFICA)
+# ==========================================
+with tab8:
+    st.markdown("### 🧬 Possíveis causas: análise apoiada em literatura veterinária")
+    st.caption("O painel pesquisa publicações no Europe PMC e usa a IA apenas para organizar hipóteses ligadas às fontes encontradas.")
+    st.warning("Este recurso não estabelece diagnóstico nem substitui a avaliação veterinária. Um resultado fora da referência, isoladamente, não identifica a causa.")
+    st.markdown("Diretriz de referência para avaliação renal: [IRIS Guidelines 2026](https://www.iris-kidney.com/iris-guidelines-1). O estadiamento renal exige diagnóstico confirmado e paciente clinicamente estável; não deve ser inferido de um único resultado isolado.")
+
+    df_lit_raw = carregar_historico()
+    if df_lit_raw.empty or not {"paciente", "parametros"}.issubset(df_lit_raw.columns):
+        st.info("Ainda não há histórico disponível para pesquisar possíveis causas.")
+    else:
+        pacientes_lit = sorted({str(x).strip() for x in df_lit_raw["paciente"].dropna() if str(x).strip()})
+        if not pacientes_lit:
+            st.info("Não há pacientes cadastrados no histórico.")
+        else:
+            idx_lit = pacientes_lit.index(nome_perfil) if nome_perfil in pacientes_lit else 0
+            paciente_lit = st.selectbox("🐾 Paciente", pacientes_lit, index=idx_lit, key="lit_paciente")
+            especie_lit = detectar_especie(raca_input)
+            df_p_lit = df_lit_raw[df_lit_raw["paciente"].astype(str).str.strip() == paciente_lit].copy()
+            df_ex_lit = montar_df_exames(df_p_lit, especie_lit)
+
+            if df_ex_lit.empty:
+                st.info("Não há parâmetros numéricos válidos para este paciente.")
+            else:
+                resumo_lit = resumo_ultimos_exames(df_ex_lit)
+                tend_lit = analisar_tendencias(df_ex_lit, _hoje_br())
+                mapa_tend = {r["parametro"]: r for _, r in tend_lit.iterrows()}
+                candidatos = []
+                for _, rr in resumo_lit.iterrows():
+                    tr = mapa_tend.get(rr["Parâmetro"])
+                    fora_ref = rr["status"] in ("abaixo", "acima")
+                    tendencia_alerta = bool(tr is not None and tr["evolucao"] == "piorando" and int(tr["n"]) >= 2)
+                    fora_persistente = bool(tr is not None and int(tr["fora_seguidas"]) >= 2)
+                    if fora_ref or tendencia_alerta or fora_persistente:
+                        candidatos.append(rr["Parâmetro"])
+                todos_lit = sorted(df_ex_lit["parametro"].dropna().unique().tolist())
+                opcoes_lit = candidatos + [x for x in todos_lit if x not in candidatos]
+
+                if candidatos:
+                    st.markdown("**Parâmetros que merecem revisão**")
+                    st.dataframe(resumo_lit[resumo_lit["Parâmetro"].isin(candidatos)][
+                        ["Parâmetro", "Último valor", "Referência", "Situação", "Variação", "Data", "Medições"]
+                    ], hide_index=True, use_container_width=True)
+                else:
+                    st.info("Nenhum parâmetro foi classificado fora da faixa atual ou como tendência de piora com os dados disponíveis. Você ainda pode pesquisar qualquer parâmetro do histórico.")
+
+                col_param, col_btn = st.columns([3, 1])
+                with col_param:
+                    padrao_lit = candidatos[0] if candidatos else todos_lit[0]
+                    parametro_lit = st.selectbox("Parâmetro para investigar", opcoes_lit,
+                                                 index=opcoes_lit.index(padrao_lit), key="lit_parametro")
+                g_lit = df_ex_lit[df_ex_lit["parametro"] == parametro_lit].sort_values("data").reset_index(drop=True)
+                ultima_lit = g_lit.iloc[-1]
+                status_lit = classificar_valor(ultima_lit["valor"], ultima_lit["ref_min"], ultima_lit["ref_max"])
+                tendencia_linha = mapa_tend.get(parametro_lit)
+                hist_lit = [{
+                    "data": pd.Timestamp(r["data"]).strftime(FORMATO_DATA_BR),
+                    "valor": float(r["valor"]),
+                    "unidade": str(r["unidade"] or ""),
+                    "referencia_min": None if pd.isna(r["ref_min"]) else float(r["ref_min"]),
+                    "referencia_max": None if pd.isna(r["ref_max"]) else float(r["ref_max"]),
+                    "origem_referencia": str(r["origem_ref"]),
+                } for _, r in g_lit.iterrows()]
+                tend_ctx = {
+                    "numero_de_dias_com_medicao": int(tendencia_linha["n"]) if tendencia_linha is not None else len(g_lit),
+                    "evolucao": str(tendencia_linha["evolucao"]) if tendencia_linha is not None else "não calculada",
+                    "tendencia_do_valor": str(tendencia_linha["tendencia"]) if tendencia_linha is not None else "não calculada",
+                    "variacao_percentual": None if tendencia_linha is None or pd.isna(tendencia_linha["delta_pct"]) else float(tendencia_linha["delta_pct"]),
+                    "fora_da_referencia_em_sequencia": int(tendencia_linha["fora_seguidas"]) if tendencia_linha is not None else 0,
+                }
+
+                unidades_param = sorted({str(u).strip() for u in g_lit["unidade"].dropna() if str(u).strip()})
+                unidades_mistas = len(unidades_param) > 1
+                if unidades_mistas:
+                    st.error("Este parâmetro possui unidades diferentes no histórico. As séries foram separadas para evitar uma comparação matemática inválida. Escolha uma série com unidade consistente.")
+                if ("Urinária" in parametro_lit or "Urinário" in parametro_lit) and any(u.lower() == "g/dl" for u in unidades_param):
+                    st.warning("Foi encontrada unidade g/dL em um parâmetro urinário. Confira a unidade original no laudo antes de interpretar o valor.")
+                st.markdown("#### Histórico observado")
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric("Último resultado", f"{float(ultima_lit['valor']):g} {ultima_lit['unidade'] or ''}".strip())
+                c2.metric("Situação", ROTULO_STATUS[status_lit])
+                c3.metric("Medições", len(g_lit))
+                c4.metric("Datas distintas", g_lit["data"].nunique())
+                st.plotly_chart(
+                    construir_fig_parametro(g_lit, str(ultima_lit["unidade"] or ""),
+                                             ultima_lit["ref_min"], ultima_lit["ref_max"],
+                                             tendencia=True, media_movel=False, rotulos=len(g_lit) <= 8),
+                    use_container_width=True, config=CONFIG_PLOTLY
+                )
+                if g_lit["data"].nunique() < 2:
+                    st.caption("Há apenas uma data de medição: não é possível avaliar uma tendência temporal confiável.")
+
+                with col_btn:
+                    executar_busca_lit = st.button("🔎 Pesquisar literatura", type="primary",
+                                                   use_container_width=True, key="lit_buscar",
+                                                   disabled=unidades_mistas)
+
+                assinatura_lit = json.dumps({
+                    "paciente": paciente_lit, "parametro": parametro_lit, "especie": especie_lit,
+                    "status": status_lit, "historico": hist_lit,
+                }, ensure_ascii=False, sort_keys=True)
+                chave_lit = "lit_resultado_" + hashlib.sha1(assinatura_lit.encode("utf-8")).hexdigest()[:16]
+                if executar_busca_lit:
+                    consulta_lit = termos_busca_veterinaria(parametro_lit, status_lit, especie_lit)
+                    try:
+                        with st.spinner("Consultando artigos científicos no Europe PMC..."):
+                            artigos_lit = buscar_artigos_europepmc(consulta_lit, limite=6)
+                        st.session_state[chave_lit + "_artigos"] = artigos_lit
+                        st.session_state.pop(chave_lit + "_analise", None)
+                        if not artigos_lit:
+                            st.warning("A pesquisa não retornou artigos para esta combinação. Tente outro parâmetro ou consulte diretamente o PubMed.")
+                        elif (tem_gemini or tem_groq) and any(a.get("resumo") for a in artigos_lit):
+                            with st.spinner("Relacionando os resultados ao que a literatura descreve..."):
+                                analise_lit = gerar_sintese_causas_literatura(
+                                    "gato" if especie_lit == "gato" else "cão", parametro_lit,
+                                    ROTULO_STATUS[status_lit], hist_lit, tend_ctx, artigos_lit
+                                )
+                            st.session_state[chave_lit + "_analise"] = analise_lit
+                        elif not (tem_gemini or tem_groq):
+                            st.info("Os artigos foram recuperados. Configure GEMINI_API_KEY ou GROQ_API_KEY para gerar a síntese assistida por IA.")
+                        else:
+                            st.warning("Os artigos recuperados não disponibilizaram resumos. Para evitar inferências a partir apenas dos títulos, não foi gerada uma lista de possíveis causas.")
+                    except Exception as e:
+                        st.error(f"Não foi possível concluir a pesquisa: {str(e)[:500]}")
+
+                artigos_salvos = st.session_state.get(chave_lit + "_artigos", [])
+                analise_salva = st.session_state.get(chave_lit + "_analise")
+                if artigos_salvos:
+                    st.markdown("#### 📚 Publicações encontradas")
+                    for i, art in enumerate(artigos_salvos, start=1):
+                        with st.expander(f"[{i}] {art.get('titulo', 'Artigo sem título')} ({art.get('ano') or 's.d.'})"):
+                            meta = " · ".join(x for x in [art.get("autores", ""), art.get("revista", ""), art.get("ano", "")] if x)
+                            if meta:
+                                st.caption(meta)
+                            if art.get("resumo"):
+                                st.write(art["resumo"])
+                            else:
+                                st.caption("O registro recuperado não disponibiliza resumo no Europe PMC.")
+                            st.markdown(f"[Abrir publicação]({art['url']})")
+                    if analise_salva:
+                        st.markdown("---")
+                        st.markdown("#### 🧭 Possíveis causas: síntese assistida por IA")
+                        if isinstance(analise_salva, dict):
+                            interpretacao = analise_salva.get("interpretacao")
+                            if interpretacao:
+                                st.write(interpretacao)
+                            causas = analise_salva.get("possiveis_causas", [])
+                            if causas:
+                                for causa in causas:
+                                    titulo_causa = causa.get("causa", "Hipótese não especificada") if isinstance(causa, dict) else str(causa)
+                                    with st.expander(titulo_causa):
+                                        if isinstance(causa, dict):
+                                            if causa.get("relacao_com_o_parametro"):
+                                                st.write(causa["relacao_com_o_parametro"])
+                                            if causa.get("evidencia"):
+                                                st.caption("Força da evidência indicada pela síntese: " + str(causa["evidencia"]))
+                                            if causa.get("o_que_diferenciar"):
+                                                st.markdown("**O que ajuda a diferenciar:** " + str(causa["o_que_diferenciar"]))
+                                            ids_fontes = causa.get("fontes", [])
+                                            if ids_fontes:
+                                                fontes_validas = [artigos_salvos[int(j)-1] for j in ids_fontes
+                                                                  if str(j).isdigit() and 1 <= int(j) <= len(artigos_salvos)]
+                                                if fontes_validas:
+                                                    st.markdown("**Fontes:**")
+                                                    for fonte in fontes_validas:
+                                                        st.markdown(f"- [{fonte.get('titulo','Publicação')}]({fonte['url']}) ({fonte.get('ano') or 's.d.'})")
+                            for rotulo, chave in [
+                                ("Contextos que podem influenciar", "contextos_que_podem_influenciar"),
+                                ("Dados que ainda faltam", "dados_que_faltam"),
+                                ("Pontos para discutir com o veterinário", "pontos_para_discutir_com_o_veterinario"),
+                            ]:
+                                itens = analise_salva.get(chave, [])
+                                if itens:
+                                    st.markdown(f"**{rotulo}**")
+                                    for item in itens:
+                                        st.markdown(f"- {item}")
+                            if analise_salva.get("limites_da_analise"):
+                                st.info("Limites: " + str(analise_salva["limites_da_analise"]))
+                        else:
+                            st.write(analise_salva)
+                    else:
+                        st.caption("A literatura foi recuperada. A síntese clínica será exibida quando houver uma chave de IA configurada.")
+
+                st.markdown("#### 🔗 Pesquisar diretamente")
+                q_pubmed = urllib.parse.quote(termos_busca_veterinaria(parametro_lit, status_lit, especie_lit))
+                st.markdown(f"[Abrir esta busca no PubMed](https://pubmed.ncbi.nlm.nih.gov/?term={q_pubmed}) · [Abrir no Europe PMC](https://europepmc.org/search?query={q_pubmed})")
+                st.caption("A consulta à base científica utiliza apenas espécie e nome do parâmetro. O nome do paciente e os dados identificáveis não são enviados à API de literatura.")
 
 # ==========================================
 # SEPARADOR 5: CONSULTAS E RELATÓRIO DA IA
