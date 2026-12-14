@@ -1344,6 +1344,193 @@ def construir_fig_tratamentos(trat):
     return fig
 
 # ==========================================
+# ANÁLISE DE EVOLUÇÃO (tendências, comparação de datas, linha do tempo clínica)
+# ==========================================
+_COR_STATUS = {"normal": "#2E8B57", "abaixo": "#D64541", "acima": "#D64541", "sem_ref": "#1B4F72"}
+ROTULO_EVOLUCAO = {"piorando": "🔴 Piorando", "fora_estavel": "🟠 Fora da faixa (estável)", "melhorando": "🟢 Melhorando",
+                   "dentro": "✅ Dentro da faixa", "sem_ref": "⚪ Sem faixa de referência"}
+_ORDEM_EVOLUCAO = {"piorando": 0, "fora_estavel": 1, "melhorando": 2, "dentro": 3, "sem_ref": 4}
+
+def _dist_faixa(v, rmin, rmax):
+    """0 dentro da faixa; fora dela, a distância ao limite mais próximo em 'larguras da faixa'."""
+    amp = float(rmax) - float(rmin)
+    if v < rmin:
+        return (rmin - v) / amp
+    if v > rmax:
+        return (v - rmax) / amp
+    return 0.0
+
+def _regressao(datas, valores):
+    """Mínimos quadrados sobre (dias desde a 1ª data, valor): (a, b, dias_totais) ou None."""
+    datas, n = list(datas), len(list(datas))
+    if n < 2:
+        return None
+    xs = [(d - datas[0]).days for d in datas]
+    mx, my = sum(xs) / n, sum(valores) / n
+    den = sum((x - mx) ** 2 for x in xs)
+    if den == 0:
+        return None
+    b = sum((x - mx) * (y - my) for x, y in zip(xs, valores)) / den
+    return my - b * mx, b, xs[-1]
+
+def _reta_tendencia(datas, valores):
+    """(x0, x1, y0, y1) da reta de tendência, ou None."""
+    datas = list(datas)
+    reg = _regressao(datas, valores)
+    if not reg:
+        return None
+    a, b, total = reg
+    return datas[0], datas[-1], a, a + b * total
+
+def analisar_tendencias(df_ex, hoje=None, limiar_pct=5.0):
+    """Uma linha por parâmetro: variação, tendência, evolução frente à faixa, % dentro da faixa e atualidade."""
+    hoje = hoje or _hoje_br()
+    linhas = []
+    for p, g in df_ex.groupby("parametro"):
+        g = g.sort_values("data")
+        n = len(g)
+        vals = [float(v) for v in g["valor"]]
+        v0, v1 = vals[0], vals[-1]
+        d0, d1 = g["data"].iloc[0], g["data"].iloc[-1]
+        rmin, rmax = g["ref_min"].iloc[-1], g["ref_max"].iloc[-1]
+        tem_ref = ref_valida(rmin, rmax)
+        delta = v1 - v0
+        dpct = delta / abs(v0) * 100 if v0 else None
+        if n < 2:
+            tendencia = "—"
+        else:
+            base = dpct if dpct is not None else (100.0 if delta else 0.0)
+            tendencia = "→ estável" if abs(base) < limiar_pct else ("↗ subindo" if delta > 0 else "↘ descendo")
+        reg = _regressao(list(g["data"]), vals) if n >= 3 else None
+        media = sum(vals) / n
+        inclin = reg[1] * 30 / abs(media) * 100 if reg and media else None
+        status = [classificar_valor(v, rmin, rmax) for v in vals]
+        fora_seg = 0
+        for st_ in reversed(status):
+            if st_ in ("abaixo", "acima"):
+                fora_seg += 1
+            else:
+                break
+        if not tem_ref:
+            evo = "sem_ref"
+        else:
+            da, db = _dist_faixa(v0, rmin, rmax), _dist_faixa(v1, rmin, rmax)
+            if n < 2:
+                evo = "fora_estavel" if db > 0 else "dentro"
+            elif db < da - 0.05:
+                evo = "melhorando"
+            elif db > da + 0.05:
+                evo = "piorando"
+            else:
+                evo = "fora_estavel" if db > 0 else "dentro"
+        linhas.append({
+            "parametro": p, "grupo": g["grupo"].iloc[-1], "n": n, "unidade": str(g["unidade"].iloc[-1] or ""),
+            "data_ini": d0, "valor_ini": v0, "data_fim": d1, "valor_fim": v1, "delta": delta, "delta_pct": dpct,
+            "tendencia": tendencia, "inclinacao_mes": inclin, "evolucao": evo,
+            "pct_dentro": 100 * sum(x == "normal" for x in status) / n if tem_ref else None,
+            "fora_seguidas": fora_seg, "dias_desde": (hoje - d1.date()).days, "historico": vals})
+    cols = ["parametro", "grupo", "n", "unidade", "data_ini", "valor_ini", "data_fim", "valor_fim", "delta", "delta_pct",
+            "tendencia", "inclinacao_mes", "evolucao", "pct_dentro", "fora_seguidas", "dias_desde", "historico"]
+    df = pd.DataFrame(linhas, columns=cols)
+    if df.empty:
+        return df
+    df["_o"] = df["evolucao"].map(_ORDEM_EVOLUCAO)
+    return df.sort_values(["_o", "parametro"]).drop(columns="_o").reset_index(drop=True)
+
+def alertas_dashboard(tend, dias_desatualizado=120):
+    """Pontos de atenção em texto: piorando, fora da faixa de forma persistente, sem medição recente."""
+    saida = {"piorando": [], "persistente": [], "desatualizado": [], "melhorando": []}
+    for _, r in tend.iterrows():
+        un = f" {r['unidade']}" if r["unidade"] else ""
+        faixa = f"{r['valor_ini']:g} → {r['valor_fim']:g}{un}"
+        if r["evolucao"] == "piorando":
+            saida["piorando"].append(f"**{r['parametro']}**: {faixa}, afastando-se da faixa saudável")
+        elif r["evolucao"] == "melhorando":
+            saida["melhorando"].append(f"**{r['parametro']}**: {faixa}, aproximando-se da faixa saudável")
+        if r["fora_seguidas"] >= 2 and r["evolucao"] != "piorando":
+            saida["persistente"].append(f"**{r['parametro']}**: fora da faixa nas últimas {r['fora_seguidas']} medições ({r['valor_fim']:g}{un})")
+        if r["n"] >= 2 and r["dias_desde"] > dias_desatualizado:
+            saida["desatualizado"].append(f"**{r['parametro']}**: última medição há {r['dias_desde']} dias")
+    return saida
+
+def comparar_datas(df_ex, d_a, d_b):
+    """Compara os parâmetros medidos nas duas datas. Devolve (DataFrame, só_em_A, só_em_B)."""
+    a = df_ex[df_ex["data"] == pd.Timestamp(d_a)].drop_duplicates("parametro", keep="last").set_index("parametro")
+    b = df_ex[df_ex["data"] == pd.Timestamp(d_b)].drop_duplicates("parametro", keep="last").set_index("parametro")
+    linhas = []
+    for p in sorted(set(a.index) & set(b.index)):
+        va, vb = float(a.loc[p, "valor"]), float(b.loc[p, "valor"])
+        rmin, rmax = b.loc[p, "ref_min"], b.loc[p, "ref_max"]
+        sa, sb = classificar_valor(va, rmin, rmax), classificar_valor(vb, rmin, rmax)
+        if ref_valida(rmin, rmax):
+            da, db = _dist_faixa(va, rmin, rmax), _dist_faixa(vb, rmin, rmax)
+            resultado = "🟢 melhorou" if db < da - 0.05 else ("🔴 piorou" if db > da + 0.05 else "⚪ igual")
+        else:
+            resultado = "—"
+        linhas.append({"parametro": p, "grupo": b.loc[p, "grupo"], "unidade": str(b.loc[p, "unidade"] or ""),
+                       "valor_a": va, "valor_b": vb, "delta": vb - va,
+                       "delta_pct": (vb - va) / abs(va) * 100 if va else None,
+                       "situacao_a": ROTULO_STATUS[sa], "situacao_b": ROTULO_STATUS[sb], "resultado": resultado})
+    cols = ["parametro", "grupo", "unidade", "valor_a", "valor_b", "delta", "delta_pct", "situacao_a", "situacao_b", "resultado"]
+    return pd.DataFrame(linhas, columns=cols), sorted(set(a.index) - set(b.index)), sorted(set(b.index) - set(a.index))
+
+def construir_fig_timeline(df_ex, params, trat=None, eventos=None, tendencia=False):
+    """Painéis empilhados com o MESMO eixo de tempo: um por parâmetro (valores reais, faixa saudável, pontos
+    coloridos pela situação) + uma faixa com os tratamentos + marcas de consultas/receitas."""
+    params = [p for p in params if (df_ex["parametro"] == p).any()]
+    barras = []
+    if trat is not None and not trat.empty:
+        varias = trat["data_doc"].nunique() > 1
+        for _, t in trat.iterrows():
+            rot = t["medicamento"] + (f" ({t['data_doc'].strftime('%d/%m')})" if varias else "")
+            for seg in t["segmentos"]:
+                barras.append((rot, pd.Timestamp(seg["ini"]), pd.Timestamp(seg["fim"]), seg["definido"],
+                               seg["fase"].get("frequencia") or ""))
+    n, n_meds = len(params), len({b[0] for b in barras})
+    linhas = n + (1 if barras else 0)
+    if linhas == 0:
+        return None
+    titulos = [f"{p} ({df_ex.loc[df_ex['parametro'] == p, 'unidade'].iloc[-1]})" if df_ex.loc[df_ex["parametro"] == p, "unidade"].iloc[-1] else p
+               for p in params] + (["💊 Tratamentos"] if barras else [])
+    fig = make_subplots(rows=linhas, cols=1, shared_xaxes=True, vertical_spacing=0.05,
+                        row_heights=[1.0] * n + ([max(0.55, 0.3 * n_meds)] if barras else []), subplot_titles=titulos)
+    for i, p in enumerate(params, start=1):
+        g = df_ex[df_ex["parametro"] == p].sort_values("data")
+        unid = str(g["unidade"].iloc[-1] or "")
+        rmin, rmax = g["ref_min"].iloc[-1], g["ref_max"].iloc[-1]
+        cores = [_COR_STATUS[classificar_valor(v, rmin, rmax)] for v in g["valor"]]
+        fig.add_trace(go.Scatter(
+            x=g["data"], y=g["valor"], mode="lines+markers", showlegend=False, line=dict(color="#85929E", width=2),
+            marker=dict(size=11, color=cores, line=dict(width=1.5, color="white")),
+            hovertemplate="<b>" + p + "</b><br>%{x|%d/%m/%Y}<br>%{y:g} " + unid + "<extra></extra>"), row=i, col=1)
+        if ref_valida(rmin, rmax):
+            fig.add_hrect(y0=rmin, y1=rmax, line_width=0, fillcolor="green", opacity=0.10, row=i, col=1)
+        reta = _reta_tendencia(list(g["data"]), [float(v) for v in g["valor"]]) if tendencia else None
+        if reta:
+            fig.add_trace(go.Scatter(x=[reta[0], reta[1]], y=[reta[2], reta[3]], mode="lines", showlegend=False,
+                                     line=dict(color="#7D3C98", width=2, dash="dash"), hoverinfo="skip"), row=i, col=1)
+        fig.update_yaxes(showgrid=True, gridcolor="rgba(200,200,200,0.2)", row=i, col=1)
+    if barras:
+        for rot, ini, fim, definido, fase in barras:
+            fig.add_trace(go.Bar(
+                base=[ini], x=[(fim - ini).total_seconds() * 1000], y=[rot], orientation="h", showlegend=False,
+                marker=dict(color="#2E86C1" if definido else "#85C1E9"),
+                hovertext=f"{rot}<br>{fase}<br>{ini:%d/%m/%Y} → {fim:%d/%m/%Y}", hoverinfo="text"), row=linhas, col=1)
+        fig.update_yaxes(autorange="reversed", row=linhas, col=1)
+    for dt, emoji in (eventos or []):
+        x = pd.Timestamp(dt).to_pydatetime()
+        fig.add_shape(type="line", x0=x, x1=x, y0=0, y1=1, xref="x", yref="paper",
+                      line=dict(color="rgba(120,120,120,0.5)", width=1, dash="dot"))
+        fig.add_annotation(x=x, y=1.0, xref="x", yref="paper", text=emoji, showarrow=False, yshift=14)
+    hoje = pd.Timestamp(_hoje_br()).to_pydatetime()
+    fig.add_shape(type="line", x0=hoje, x1=hoje, y0=0, y1=1, xref="x", yref="paper", line=dict(color="gray", width=1, dash="dash"))
+    fig.update_xaxes(type="date", tickformat="%d/%m/%y", showgrid=False)
+    fig.update_annotations(font_size=12)
+    fig.update_layout(barmode="overlay", height=int(230 * n + (110 + 30 * n_meds if barras else 0) + 70),
+                      margin=dict(l=10, r=10, t=50, b=10), plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)")
+    return fig
+
+# ==========================================
 # PROMPTS (um único pedido à IA por documento / rótulo)
 # ==========================================
 PROMPT_EXTRACAO_EXAME = """Você é um assistente veterinário. Leia o documento médico veterinário descrito abaixo.
@@ -2273,6 +2460,25 @@ with tab4:
                 f"📄 Usa a faixa de referência impressa no laudo; quando não há, usa valores padrão para {nome_especie} "
                 f"(definido pelo campo *Espécie / Raça* do perfil). Esta aba não chama a IA, exceto nos botões opcionais."
             )
+            hoje_dash = _hoje_br()
+            periodo_sel = st.radio("🗓️ Período", ["Tudo", "Últimos 12 meses", "Últimos 6 meses", "Últimos 3 meses", "Personalizado"],
+                                   horizontal=True, key=f"dash_periodo_{paciente_dash_sel}")
+            if periodo_sel != "Tudo":
+                lim_min, lim_max = df_ex["data"].min().date(), max(df_ex["data"].max().date(), hoje_dash)
+                if periodo_sel == "Personalizado":
+                    faixa_p = st.date_input("Intervalo", value=(lim_min, lim_max), min_value=lim_min, max_value=lim_max,
+                                            format="DD/MM/YYYY", key=f"dash_intervalo_{paciente_dash_sel}")
+                    d_ini_p, d_fim_p = faixa_p if isinstance(faixa_p, (tuple, list)) and len(faixa_p) == 2 else (lim_min, lim_max)
+                else:
+                    dias_p = {"Últimos 12 meses": 365, "Últimos 6 meses": 183, "Últimos 3 meses": 92}[periodo_sel]
+                    d_ini_p, d_fim_p = hoje_dash - datetime.timedelta(days=dias_p), hoje_dash
+                df_per = df_ex[(df_ex["data"].dt.date >= d_ini_p) & (df_ex["data"].dt.date <= d_fim_p)]
+                if df_per.empty:
+                    st.warning("Nenhum exame neste período: mostrando todo o histórico.")
+                else:
+                    df_ex = df_per
+                    st.caption(f"Período: {d_ini_p.strftime('%d/%m/%Y')} a {d_fim_p.strftime('%d/%m/%Y')} · "
+                               f"{df_ex['data'].nunique()} data(s) de exame")
             df_ex_completo = df_ex
             grupos_presentes = [g for g in _ORDEM_GRUPOS if (df_ex_completo["grupo"] == g).any()]
             grupo_sel = st.radio("📂 Grupo de parâmetros", ["Todos"] + grupos_presentes, horizontal=True,
@@ -2282,18 +2488,32 @@ with tab4:
             n_unicos = int((df_ex.groupby("parametro").size() == 1).sum())
             st.caption(f"{df_ex['parametro'].nunique()} parâmetros neste grupo · {n_unicos} com uma única medição "
                        "(aparecem como um ponto, sem linha, até haver um 2º exame).")
-            aba_geral, aba_mini, aba_detalhe, aba_tabela = st.tabs(
-                ["🌐 Visão geral", "🧩 Gráfico de cada exame", "🔬 Detalhe de um exame", "📅 Tabela completa"]
+            aba_geral, aba_tend, aba_timeline, aba_comp, aba_mini, aba_detalhe, aba_tabela = st.tabs(
+                ["🌐 Visão geral", "📉 Tendências", "🧭 Linha do tempo clínica", "🔀 Comparar datas",
+                 "🧩 Gráfico de cada exame", "🔬 Detalhe de um exame", "📅 Tabela completa"]
             )
+            tend = analisar_tendencias(df_ex, hoje_dash)
+            trat_dash = montar_tratamentos(df_pac_dash)
+            alertas_d = alertas_dashboard(tend)
 
             # ---------- VISÃO GERAL ----------
             with aba_geral:
                 resumo_df = resumo_ultimos_exames(df_ex)
                 fora = int(resumo_df["status"].isin(["abaixo", "acima"]).sum())
-                m1, m2, m3 = st.columns(3)
+                m1, m2, m3, m4 = st.columns(4)
                 m1.metric("Datas de exame", int(df_ex["data"].nunique()))
                 m2.metric("Parâmetros", len(resumo_df))
                 m3.metric("Fora da faixa (último exame)", fora)
+                m4.metric("Piorando", len(alertas_d["piorando"]))
+                if alertas_d["piorando"] or alertas_d["persistente"] or alertas_d["desatualizado"]:
+                    with st.expander("⚠️ Pontos de atenção", expanded=bool(alertas_d["piorando"])):
+                        for titulo_a, chave_a in (("🔴 Piorando", "piorando"), ("🟠 Fora da faixa de forma persistente", "persistente"),
+                                                  ("⏰ Sem medição recente", "desatualizado")):
+                            if alertas_d[chave_a]:
+                                st.markdown(f"**{titulo_a}**")
+                                for linha_a in alertas_d[chave_a][:8]:
+                                    st.markdown(f"- {linha_a}")
+                        st.caption("Detalhes e números na aba **📉 Tendências**.")
 
                 st.markdown("#### 🩺 Situação atual")
                 st.dataframe(resumo_df.drop(columns=["status"]), hide_index=True, use_container_width=True)
@@ -2334,6 +2554,112 @@ with tab4:
                                    "**🧩 Gráfico de cada exame**.")
                 else:
                     st.info("Selecione ao menos um parâmetro.")
+
+            # ---------- TENDÊNCIAS ----------
+            with aba_tend:
+                st.caption("Compara a 1ª e a última medição de cada parâmetro no período escolhido. "
+                           "“Evolução” diz se o valor está se aproximando ou se afastando da faixa saudável; "
+                           "“Tendência” é só a direção do valor (±5% conta como estável).")
+                t1, t2, t3, t4 = st.columns(4)
+                t1.metric("🔴 Piorando", len(alertas_d["piorando"]))
+                t2.metric("🟢 Melhorando", len(alertas_d["melhorando"]))
+                t3.metric("🟠 Fora há 2+ medições", int((tend["fora_seguidas"] >= 2).sum()))
+                t4.metric("⏰ Sem medição recente", len(alertas_d["desatualizado"]))
+                so_atencao = st.checkbox("Mostrar só o que pede atenção (piorando ou fora da faixa)",
+                                         key=f"tend_atencao_{paciente_dash_sel}")
+                tv = tend[tend["evolucao"].isin(["piorando", "fora_estavel"])] if so_atencao else tend
+                if tv.empty:
+                    st.success("Nada pede atenção neste período. ✅")
+                else:
+                    st.dataframe(pd.DataFrame({
+                        "Parâmetro": tv["parametro"], "Grupo": tv["grupo"], "Medições": tv["n"],
+                        "Evolução": tv["evolucao"].map(ROTULO_EVOLUCAO), "Tendência": tv["tendencia"],
+                        "Inicial": [f"{v:g} ({d.strftime('%d/%m/%y')})" for v, d in zip(tv["valor_ini"], tv["data_ini"])],
+                        "Atual": [f"{v:g} {u} ({d.strftime('%d/%m/%y')})".replace("  ", " ") for v, u, d in zip(tv["valor_fim"], tv["unidade"], tv["data_fim"])],
+                        "Δ": [f"{x:+g}" if n_ > 1 else "—" for x, n_ in zip(tv["delta"], tv["n"])],
+                        "Δ %": [f"{x:+.1f}%" if x is not None and not pd.isna(x) and n_ > 1 else "—" for x, n_ in zip(tv["delta_pct"], tv["n"])],
+                        "Ritmo (%/mês)": [f"{x:+.1f}%" if x is not None and not pd.isna(x) else "—" for x in tv["inclinacao_mes"]],
+                        "Dentro da faixa": [f"{x:.0f}%" if x is not None and not pd.isna(x) else "—" for x in tv["pct_dentro"]],
+                        "Última há": [f"{d} dias" for d in tv["dias_desde"]],
+                        "Histórico": tv["historico"],
+                    }), hide_index=True, use_container_width=True,
+                        column_config={"Histórico": st.column_config.LineChartColumn("Histórico", width="small")})
+                    st.caption("“Ritmo” é a inclinação da reta de tendência (precisa de 3+ medições). "
+                               "“Dentro da faixa” é a % de medições normais.")
+
+            # ---------- LINHA DO TEMPO CLÍNICA ----------
+            with aba_timeline:
+                st.caption("Vários parâmetros no MESMO eixo de tempo, com os tratamentos embaixo: dá para ver o que "
+                           "mudou depois de começar (ou parar) um medicamento. Pontos verdes = normais, vermelhos = fora da faixa.")
+                todos_tl = sorted(df_ex["parametro"].unique())
+                padrao_tl = [p for p in tend["parametro"] if int(tend.loc[tend["parametro"] == p, "n"].iloc[0]) >= 2][:4] or list(tend["parametro"])[:3]
+                chave_tl = f"{paciente_dash_sel}_{grupo_sel}_{periodo_sel}"
+                sel_tl = st.multiselect("Parâmetros (até 6)", todos_tl, default=padrao_tl, key=f"tl_params_{chave_tl}")
+                o1, o2, o3 = st.columns(3)
+                tl_tend = o1.checkbox("Linha de tendência", key=f"tl_tend_{chave_tl}")
+                tl_trat = o2.checkbox("Mostrar tratamentos", value=True, key=f"tl_trat_{chave_tl}")
+                tl_even = o3.checkbox("Marcar consultas e receitas", value=True, key=f"tl_even_{chave_tl}")
+                if len(sel_tl) > 6:
+                    st.warning("Mostrando só os 6 primeiros parâmetros para o gráfico ficar legível.")
+                    sel_tl = sel_tl[:6]
+                if not sel_tl:
+                    st.info("Selecione ao menos um parâmetro.")
+                else:
+                    lo_tl, hi_tl = df_ex["data"].min() - pd.Timedelta(days=30), max(df_ex["data"].max(), pd.Timestamp(hoje_dash)) + pd.Timedelta(days=45)
+                    trat_tl = None
+                    if tl_trat and not trat_dash.empty:
+                        trat_tl = trat_dash[[(t["fim"] is not None and pd.Timestamp(t["fim"]) >= lo_tl and pd.Timestamp(t["inicio"]) <= hi_tl)
+                                              for _, t in trat_dash.iterrows()]]
+                    eventos_tl = []
+                    if tl_even:
+                        for _, rr in df_pac_dash.iterrows():
+                            tp, dt_ev = str(rr.get("tipo_documento", "")), parse_data(rr.get("data"))
+                            if dt_ev and lo_tl <= pd.Timestamp(dt_ev) <= hi_tl:
+                                if re.search(r"receita", tp, re.I):
+                                    eventos_tl.append((dt_ev, "💊"))
+                                elif re.search(r"consulta", tp, re.I):
+                                    eventos_tl.append((dt_ev, "🩺"))
+                    fig_tl = construir_fig_timeline(df_ex, sel_tl, trat_tl, eventos_tl, tl_tend)
+                    if fig_tl is not None:
+                        st.plotly_chart(fig_tl, use_container_width=True)
+                    legenda = "Linha cinza tracejada = hoje. 💊 receita · 🩺 consulta."
+                    if tl_trat and trat_dash.empty:
+                        legenda += " Para ver tratamentos aqui, leia receitas com a IA (aba Adicionar Registo) ou cadastre em Medicamentos."
+                    st.caption(legenda)
+
+            # ---------- COMPARAR DATAS ----------
+            with aba_comp:
+                datas_cmp = sorted(df_ex["data"].dt.date.unique())
+                if len(datas_cmp) < 2:
+                    st.info("É preciso ter exames em pelo menos duas datas para comparar.")
+                else:
+                    chave_cmp = f"{paciente_dash_sel}_{grupo_sel}_{periodo_sel}"
+                    ca, cb = st.columns(2)
+                    d_a = ca.selectbox("📅 Data A (antes)", datas_cmp, index=len(datas_cmp) - 2,
+                                       format_func=lambda d: d.strftime(FORMATO_DATA_BR), key=f"cmp_a_{chave_cmp}")
+                    d_b = cb.selectbox("📅 Data B (depois)", datas_cmp, index=len(datas_cmp) - 1,
+                                       format_func=lambda d: d.strftime(FORMATO_DATA_BR), key=f"cmp_b_{chave_cmp}")
+                    df_cmp, so_a, so_b = comparar_datas(df_ex, d_a, d_b)
+                    if df_cmp.empty:
+                        st.info("Nenhum parâmetro foi medido nas duas datas escolhidas.")
+                    else:
+                        k1, k2, k3 = st.columns(3)
+                        k1.metric("🟢 Melhoraram", int((df_cmp["resultado"] == "🟢 melhorou").sum()))
+                        k2.metric("🔴 Pioraram", int((df_cmp["resultado"] == "🔴 piorou").sum()))
+                        k3.metric("Parâmetros comparados", len(df_cmp))
+                        st.dataframe(pd.DataFrame({
+                            "Parâmetro": df_cmp["parametro"], "Grupo": df_cmp["grupo"],
+                            f"A ({d_a.strftime('%d/%m/%y')})": [f"{v:g}" for v in df_cmp["valor_a"]],
+                            f"B ({d_b.strftime('%d/%m/%y')})": [f"{v:g} {u}".strip() for v, u in zip(df_cmp["valor_b"], df_cmp["unidade"])],
+                            "Δ": [f"{x:+g}" for x in df_cmp["delta"]],
+                            "Δ %": [f"{x:+.1f}%" if x is not None and not pd.isna(x) else "—" for x in df_cmp["delta_pct"]],
+                            "Situação A → B": [f"{a_} → {b_}" for a_, b_ in zip(df_cmp["situacao_a"], df_cmp["situacao_b"])],
+                            "Resultado": df_cmp["resultado"],
+                        }), hide_index=True, use_container_width=True)
+                    if so_a:
+                        st.caption("Só medidos na data A: " + ", ".join(so_a))
+                    if so_b:
+                        st.caption("Só medidos na data B: " + ", ".join(so_b))
 
             # ---------- MINI-GRÁFICOS ----------
             with aba_mini:
@@ -2448,10 +2774,14 @@ with tab4:
 
                 st.markdown("---")
                 st.markdown(f"#### 📈 Evolução de **{param_sel.upper()}**")
+                op1, op2 = st.columns(2)
+                det_tend = op1.checkbox("Linha de tendência", key=f"det_tend_{paciente_dash_sel}")
+                det_trat = op2.checkbox("Marcar início de tratamentos", value=True, key=f"det_trat_{paciente_dash_sel}")
+                cores_pts = [_COR_STATUS[classificar_valor(v, ref_min, ref_max)] for v in g["valor"]]
                 fig_line = go.Figure(go.Scatter(
                     x=g["data"], y=g["valor"], mode="lines+markers",
                     line=dict(color="#2E86C1", width=4, shape="spline"),
-                    marker=dict(size=10, color="#1B4F72", line=dict(width=2, color="white")),
+                    marker=dict(size=11, color=cores_pts, line=dict(width=2, color="white")),
                     fill="tozeroy", fillcolor="rgba(46, 134, 193, 0.15)",
                     hovertemplate="%{x|%d/%m/%Y}<br>%{y} " + unid + "<extra></extra>",
                 ))
@@ -2466,7 +2796,31 @@ with tab4:
                     yaxis=dict(showgrid=True, gridcolor="rgba(200, 200, 200, 0.2)"),
                     plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)"
                 )
+                reta_det = _reta_tendencia(list(g["data"]), [float(v) for v in g["valor"]]) if det_tend else None
+                if reta_det:
+                    fig_line.add_trace(go.Scatter(x=[reta_det[0], reta_det[1]], y=[reta_det[2], reta_det[3]], mode="lines",
+                                                  name="Tendência", line=dict(color="#7D3C98", width=2, dash="dash"), hoverinfo="skip"))
+                if det_trat and not trat_dash.empty:
+                    lo_d, hi_d = g["data"].min() - pd.Timedelta(days=45), g["data"].max() + pd.Timedelta(days=45)
+                    for _, t_ in trat_dash.iterrows():
+                        if lo_d <= pd.Timestamp(t_["inicio"]) <= hi_d:
+                            x_t = pd.Timestamp(t_["inicio"]).to_pydatetime()
+                            fig_line.add_shape(type="line", x0=x_t, x1=x_t, y0=0, y1=1, xref="x", yref="paper",
+                                               line=dict(color="rgba(125,60,152,0.55)", width=1.5, dash="dot"))
+                            fig_line.add_annotation(x=x_t, y=1.0, xref="x", yref="paper", text="💊 " + t_["medicamento"][:18],
+                                                    showarrow=False, yshift=12, font=dict(size=10))
                 st.plotly_chart(fig_line, use_container_width=True)
+                linha_t = tend[tend["parametro"] == param_sel]
+                if not linha_t.empty:
+                    lt = linha_t.iloc[0]
+                    partes = [f"**{ROTULO_EVOLUCAO[lt['evolucao']]}**"]
+                    if lt["n"] > 1 and lt["delta_pct"] is not None and not pd.isna(lt["delta_pct"]):
+                        partes.append(f"{lt['valor_ini']:g} → {lt['valor_fim']:g} ({lt['delta_pct']:+.1f}% desde {lt['data_ini'].strftime('%d/%m/%Y')})")
+                    if lt["inclinacao_mes"] is not None and not pd.isna(lt["inclinacao_mes"]):
+                        partes.append(f"ritmo {lt['inclinacao_mes']:+.1f}%/mês")
+                    if lt["pct_dentro"] is not None and not pd.isna(lt["pct_dentro"]):
+                        partes.append(f"{lt['pct_dentro']:.0f}% das medições dentro da faixa")
+                    st.caption(" · ".join(partes))
 
                 st.markdown("---")
                 tab_kpis, tab_dados, tab_ia = st.tabs(["📊 Máx & Mín", "📅 Tabela Bruta", "🧠 Ajuda da IA"])
