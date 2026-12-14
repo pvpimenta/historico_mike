@@ -1124,7 +1124,15 @@ def tabela_conferencia(params, especie="cao"):
         })
     return pd.DataFrame(linhas)
 
-_COLUNAS_EXAMES = ["data", "parametro", "valor", "unidade", "ref_min", "ref_max", "origem_ref", "grupo"]
+TIPO_FAIXA = "Faixa personalizada"      # registro especial: guarda a faixa de referência escolhida para um paciente
+_COLUNAS_EXAMES = ["data", "parametro", "valor", "unidade", "ref_min", "ref_max", "origem_ref", "grupo", "registro_id", "documento"]
+
+def _texto_documento(r, tipo):
+    partes = [tipo or "Registro"]
+    medico = _s(r.get("medico"))
+    if medico and medico not in ("—", "-"):
+        partes.append(medico)
+    return " · ".join(partes) + (f" (#{_s(r.get('id'))})" if _s(r.get("id")) else "")
 
 def montar_df_exames(df_hist, especie="cao"):
     """Tabela longa (uma linha por data x parâmetro) com referência já resolvida."""
@@ -1137,11 +1145,18 @@ def montar_df_exames(df_hist, especie="cao"):
             df_hist = df_hist.loc[criado.sort_values(kind="stable", na_position="first").index]
         except Exception:
             pass
-    linhas = []
+    linhas, overrides = [], {}
     for _, r in df_hist.iterrows():
         tipo = str(r.get("tipo_documento", ""))
+        if re.search(TIPO_FAIXA, tipo, re.I):            # faixas personalizadas: a última guardada vale
+            for nome, bruto in _como_dict(r.get("parametros")).items():
+                if isinstance(bruto, dict):
+                    a_, b_ = _normalizar_faixa(bruto.get("ref_min"), bruto.get("ref_max"))
+                    overrides[normalizar_nome_parametro(nome)] = (a_, b_, _s(bruto.get("unidade"))) if a_ is not None else None
+            continue
         if re.search(r"nutri|lembrete|medicament", tipo, re.I):
             continue
+        documento, registro_id = _texto_documento(r, tipo), r.get("id")
         data = parse_data(r.get("data"))
         params = _como_dict(r.get("parametros"))
         achados = normalizar_itens(r.get("itens")).get("achados", [])
@@ -1159,13 +1174,15 @@ def montar_df_exames(df_hist, especie="cao"):
                 rmin = rmin * fator if rmin is not None and abs(rmin) < 1000 else rmin
                 rmax = rmax * fator if rmax is not None and abs(rmax) < 1000 else rmax
             linhas.append({"data": pd.Timestamp(data), "parametro": nome_pad, "valor": valor,
-                           "unidade": unid or _UNIDADE_PADRAO.get(nome_pad, ""), "ref_min": rmin, "ref_max": rmax})
+                           "unidade": unid or _UNIDADE_PADRAO.get(nome_pad, ""), "ref_min": rmin, "ref_max": rmax,
+                           "registro_id": registro_id, "documento": documento})
         for a in achados:                               # ex.: "até 15 leveduras por campo" na citologia
             if a["quantidade"] is None or not a["estrutura"]:
                 continue
             nome_ach = f"{a['estrutura']} ({a['exame'] or 'citologia'}{', ' + a['unidade'] if a['unidade'] else ''})"
             linhas.append({"data": pd.Timestamp(data), "parametro": nome_ach, "valor": float(a["quantidade"]),
-                           "unidade": a["unidade"], "ref_min": None, "ref_max": None})
+                           "unidade": a["unidade"], "ref_min": None, "ref_max": None,
+                           "registro_id": registro_id, "documento": documento})
     if not linhas:
         return vazio
 
@@ -1189,6 +1206,9 @@ def montar_df_exames(df_hist, especie="cao"):
                 a, b = padrao[especie]
                 rmin, rmax, origem = a, b, "padrão"
                 unid = unid or padrao["unidade"]
+        if overrides.get(p):                             # faixa personalizada vence laudo e padrão
+            a_, b_, u_ = overrides[p]
+            unid, rmin, rmax, origem = unid or u_, a_, b_, "personalizada"
         refs[p] = (unid, rmin, rmax, origem)
 
     df["unidade"] = df["parametro"].map(lambda p: refs[p][0])
@@ -1530,6 +1550,98 @@ def construir_fig_timeline(df_ex, params, trat=None, eventos=None, tendencia=Fal
                       margin=dict(l=10, r=10, t=50, b=10), plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)")
     return fig
 
+CONFIG_PLOTLY = {"displaylogo": False, "scrollZoom": True, "modeBarButtonsToRemove": ["lasso2d", "select2d"],
+                 "toImageButtonOptions": {"format": "png", "scale": 2}}
+ROTULO_ORIGEM = {"laudo": "📄 faixa lida do laudo", "padrão": "📚 faixa padrão genérica", "IA": "✨ faixa sugerida pela IA",
+                 "personalizada": "✏️ faixa personalizada", "—": "sem faixa"}
+
+def filtrar_parametros(lista, termo):
+    """Busca sem acento e sem ordem: 'prot ur' encontra 'Proteína Urinária'."""
+    tokens = _chave_param(termo).split()
+    return [p for p in lista if all(t in _chave_param(p) for t in tokens)]
+
+def estatisticas_parametro(g, rmin, rmax):
+    g = g.sort_values("data").reset_index(drop=True)
+    vals = [float(v) for v in g["valor"]]
+    n, serie = len(vals), pd.Series(vals)
+    dif = g["data"].diff().dt.days.dropna()
+    imax, imin = int(serie.idxmax()), int(serie.idxmin())
+    dentro = [classificar_valor(v, rmin, rmax) == "normal" for v in vals] if ref_valida(rmin, rmax) else None
+    media = float(serie.mean())
+    desvio = float(serie.std()) if n > 1 else None
+    return {"n": n, "primeira": g["data"].iloc[0], "ultima": g["data"].iloc[-1],
+            "min": (vals[imin], g["data"].iloc[imin]), "max": (vals[imax], g["data"].iloc[imax]),
+            "media": media, "mediana": float(serie.median()), "desvio": desvio,
+            "cv": desvio / abs(media) * 100 if desvio is not None and media else None,
+            "intervalo_medio": float(dif.mean()) if len(dif) else None, "maior_intervalo": int(dif.max()) if len(dif) else None,
+            "pct_dentro": 100 * sum(dentro) / n if dentro else None,
+            "var_total": vals[-1] - vals[0], "var_pct": (vals[-1] - vals[0]) / abs(vals[0]) * 100 if vals[0] else None}
+
+def construir_fig_parametro(g, unid, rmin, rmax, tendencia=False, media_movel=False, rotulos=False,
+                            marcas=None, eventos=None, altura=500):
+    """Gráfico interativo de UM parâmetro: faixa saudável, pontos coloridos pela situação, hover com Δ e documento,
+    seletor de período (1m/3m/6m/1a/tudo), mini-mapa para navegar, tendência, média móvel e marcas clínicas."""
+    g = g.sort_values("data").reset_index(drop=True)
+    vals = [float(v) for v in g["valor"]]
+    status = [classificar_valor(v, rmin, rmax) for v in vals]
+    docs = list(g["documento"]) if "documento" in g.columns else [""] * len(g)
+    custom = []
+    for i, v in enumerate(vals):
+        custom.append([docs[i], ROTULO_STATUS[status[i]], f"{v - vals[i - 1]:+g}" if i else "—",
+                       f"{(g['data'].iloc[i] - g['data'].iloc[i - 1]).days} dias depois" if i else "1ª medição"])
+    fig = go.Figure()
+    if ref_valida(rmin, rmax):
+        fig.add_hrect(y0=rmin, y1=rmax, line_width=0, fillcolor="green", opacity=0.10,
+                      annotation_text=f"Faixa saudável {rmin:g}–{rmax:g}", annotation_position="top left",
+                      annotation_font=dict(color="green", size=11))
+    fig.add_trace(go.Scatter(
+        x=g["data"], y=vals, mode="lines+markers", name="Medições",
+        line=dict(color="#85929E", width=2.5),
+        marker=dict(size=13, color=[_COR_STATUS[x] for x in status], line=dict(width=2, color="white")),
+        customdata=custom,
+        hovertemplate="<b>%{x|%d/%m/%Y}</b><br>Valor: <b>%{y:g} " + unid + "</b><br>%{customdata[1]}"
+                      "<br>Δ vs anterior: %{customdata[2]} · %{customdata[3]}<br>📄 %{customdata[0]}<extra></extra>"))
+    if media_movel and len(vals) >= 3:
+        mm = pd.Series(vals).rolling(3, min_periods=2).mean()
+        fig.add_trace(go.Scatter(x=g["data"], y=mm, mode="lines", name="Média móvel (3)",
+                                 line=dict(color="#E67E22", width=2, dash="dot"), hoverinfo="skip"))
+    reta = _reta_tendencia(list(g["data"]), vals) if tendencia else None
+    if reta:
+        fig.add_trace(go.Scatter(x=[reta[0], reta[1]], y=[reta[2], reta[3]], mode="lines", name="Tendência",
+                                 line=dict(color="#7D3C98", width=2, dash="dash"), hoverinfo="skip"))
+    if rotulos:
+        for dt, v in zip(g["data"], vals):
+            fig.add_annotation(x=dt, y=v, text=f"{v:g}", showarrow=False, yshift=16, font=dict(size=11))
+    elif len(vals) >= 3:                                  # sem rótulos, destaca só o máximo e o mínimo
+        imax, imin = vals.index(max(vals)), vals.index(min(vals))
+        for idx, txt, ay in ((imax, "máx.", -32), (imin, "mín.", 32)):
+            if imax != imin:
+                fig.add_annotation(x=g["data"].iloc[idx], y=vals[idx], text=txt, showarrow=True, arrowhead=2,
+                                   ay=ay, ax=0, font=dict(size=10, color="gray"))
+    for k, (dt, texto) in enumerate(marcas or []):
+        x = pd.Timestamp(dt).to_pydatetime()
+        fig.add_shape(type="line", x0=x, x1=x, y0=0, y1=1, xref="x", yref="paper",
+                      line=dict(color="rgba(125,60,152,0.55)", width=1.5, dash="dot"))
+        fig.add_annotation(x=x, y=1.0, xref="x", yref="paper", text=texto, showarrow=False,
+                           yshift=30 + 16 * (k % 2), font=dict(size=10))
+    for dt, emoji in (eventos or []):
+        x = pd.Timestamp(dt).to_pydatetime()
+        fig.add_shape(type="line", x0=x, x1=x, y0=0, y1=1, xref="x", yref="paper",
+                      line=dict(color="rgba(120,120,120,0.45)", width=1, dash="dot"))
+        fig.add_annotation(x=x, y=1.0, xref="x", yref="paper", text=emoji, showarrow=False, yshift=11)
+    fig.update_xaxes(type="date", tickformat="%d/%m/%Y", showgrid=False,
+                     rangeslider=dict(visible=len(vals) > 1, thickness=0.07),
+                     rangeselector=dict(bgcolor="rgba(150,150,150,0.15)", x=0, y=1.13, yanchor="bottom", buttons=[
+                         dict(count=1, label="1m", step="month", stepmode="backward"),
+                         dict(count=3, label="3m", step="month", stepmode="backward"),
+                         dict(count=6, label="6m", step="month", stepmode="backward"),
+                         dict(count=1, label="1a", step="year", stepmode="backward"),
+                         dict(step="all", label="tudo")]))
+    fig.update_yaxes(title=unid or None, showgrid=True, gridcolor="rgba(200,200,200,0.2)")
+    fig.update_layout(height=altura, margin=dict(l=10, r=10, t=95, b=10), hovermode="closest",
+                      legend=dict(orientation="h", y=1.27, x=0), plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)")
+    return fig
+
 # ==========================================
 # PROMPTS (um único pedido à IA por documento / rótulo)
 # ==========================================
@@ -1723,7 +1835,7 @@ def analisar_historico_debug(df_banco, df_cache=None, especie="cao", limite_linh
                 nomes_map[(str(k), nome_pad)] = nomes_map.get((str(k), nome_pad), 0) + 1
         data = parse_data(r.get("data"))
         ilegivel = isinstance(bruto, str) and bruto.strip() not in ("", "{}", "[]") and not dict_bruto
-        ignorado = bool(re.search(r"nutri|lembrete|medicament", tipo, re.I))
+        ignorado = bool(re.search(r"nutri|lembrete|medicament|faixa personalizada", tipo, re.I))
         if ignorado:
             motivo = f"tipo “{tipo}” não entra nos gráficos de exames"
         elif data is None:
@@ -1805,7 +1917,7 @@ def analisar_historico_debug(df_banco, df_cache=None, especie="cao", limite_linh
             "paciente": pac, "registros": len(regs_p), "ultimo_registro": regs_p[0]["data"],
             "parametros_nos_graficos": int(df_ex["parametro"].nunique()) if not df_ex.empty else 0,
             "registros_com_peso": len(pesos_p)})
-        validos_p = [x for x in regs_p if x["data_iso"] and not re.search(r"nutri|lembrete|medicament", x["tipo"], re.I)]
+        validos_p = [x for x in regs_p if x["data_iso"] and not re.search(r"nutri|lembrete|medicament|faixa personalizada", x["tipo"], re.I)]
         if pesos_p and validos_p and not validos_p[0]["tem_peso"]:
             rel["alertas"].append(
                 f"O registro mais recente de {pac} ({validos_p[0]['data']}, {validos_p[0]['tipo']}) não traz peso; "
@@ -2290,6 +2402,7 @@ with tab2:
 
             df['data_dt'] = converter_coluna_data(df['data'])
             df_filtrado = df[df["paciente"].astype(str) == paciente_sel].sort_values(by="data_dt", ascending=ordem_asc)
+            df_filtrado = df_filtrado[~df_filtrado["tipo_documento"].astype(str).str.contains(TIPO_FAIXA, case=False, na=False)]
 
             if busca:
                 df_filtrado = df_filtrado[
@@ -2488,9 +2601,9 @@ with tab4:
             n_unicos = int((df_ex.groupby("parametro").size() == 1).sum())
             st.caption(f"{df_ex['parametro'].nunique()} parâmetros neste grupo · {n_unicos} com uma única medição "
                        "(aparecem como um ponto, sem linha, até haver um 2º exame).")
-            aba_geral, aba_tend, aba_timeline, aba_comp, aba_mini, aba_detalhe, aba_tabela = st.tabs(
-                ["🌐 Visão geral", "📉 Tendências", "🧭 Linha do tempo clínica", "🔀 Comparar datas",
-                 "🧩 Gráfico de cada exame", "🔬 Detalhe de um exame", "📅 Tabela completa"]
+            aba_geral, aba_expl, aba_tend, aba_timeline, aba_comp, aba_mini, aba_tabela = st.tabs(
+                ["🌐 Visão geral", "🔎 Explorador de parâmetros", "📉 Tendências", "🧭 Linha do tempo clínica",
+                 "🔀 Comparar datas", "🧩 Gráfico de cada exame", "📅 Tabela completa"]
             )
             tend = analisar_tendencias(df_ex, hoje_dash)
             trat_dash = montar_tratamentos(df_pac_dash)
@@ -2668,193 +2781,227 @@ with tab4:
                     st.info("Há muitos parâmetros. Escolha um **grupo** acima (Hemograma, Urina...) para ver menos gráficos por vez.")
                 st.plotly_chart(construir_fig_mini(df_ex), use_container_width=True)
 
-            # ---------- DETALHE ----------
-            with aba_detalhe:
-                lista_param = sorted(df_ex["parametro"].unique())
-                param_sel = st.selectbox("🔬 Qual exame/parâmetro deseja analisar?", lista_param,
-                                         key=f"dash_param_{paciente_dash_sel}")
-                g = df_ex[df_ex["parametro"] == param_sel].sort_values("data")
-                unid = str(g["unidade"].iloc[-1] or "")
-                origem = g["origem_ref"].iloc[-1]
-                ref_min0 = g["ref_min"].iloc[-1]
-                ref_max0 = g["ref_max"].iloc[-1]
-                ref_min0 = 0.0 if pd.isna(ref_min0) else float(ref_min0)
-                ref_max0 = 0.0 if pd.isna(ref_max0) else float(ref_max0)
+            # ---------- EXPLORADOR DE PARÂMETROS ----------
+            with aba_expl:
+                chave_exp = f"{paciente_dash_sel}_{grupo_sel}_{periodo_sel}"
+                todos_exp = sorted(df_ex["parametro"].unique())
+                termo_exp = st.text_input("🔎 Buscar parâmetro", key=f"exp_busca_{chave_exp}",
+                                          placeholder="Digite parte do nome: peso, creat, pressão, urina...")
+                opcoes_exp = filtrar_parametros(todos_exp, termo_exp)
+                st.caption(f"{len(opcoes_exp)} de {len(todos_exp)} parâmetros" +
+                           (f" para “{termo_exp.strip()}”" if termo_exp.strip() else "") +
+                           " · todos recebem a mesma análise: histórico por data, faixa, tendência e documento de origem.")
+                if not opcoes_exp:
+                    st.warning("Nenhum parâmetro encontrado. Tente outra parte do nome.")
+                else:
+                    sel_key = f"exp_param_{chave_exp}"
+                    cat = tend[tend["parametro"].isin(opcoes_exp)].reset_index(drop=True)
+                    df_cat = pd.DataFrame({
+                        "Parâmetro": cat["parametro"], "Grupo": cat["grupo"], "Medições": cat["n"],
+                        "Última data": [d.strftime(FORMATO_DATA_BR) for d in cat["data_fim"]],
+                        "Último valor": [f"{v:g} {u}".strip() for v, u in zip(cat["valor_fim"], cat["unidade"])],
+                        "Evolução": cat["evolucao"].map(ROTULO_EVOLUCAO), "Histórico": cat["historico"]})
+                    cfg_cat = {"Histórico": st.column_config.LineChartColumn("Histórico", width="small")}
+                    ev_cat = None
+                    with st.expander("📚 Catálogo de parâmetros — clique numa linha para abrir",
+                                     expanded=bool(termo_exp.strip()) and len(opcoes_exp) > 1):
+                        try:
+                            ev_cat = st.dataframe(df_cat, hide_index=True, use_container_width=True, column_config=cfg_cat,
+                                                  on_select="rerun", selection_mode="single-row",
+                                                  key=f"exp_cat_{chave_exp}_{termo_exp.strip()}")
+                        except TypeError:                       # Streamlit antigo, sem seleção de linhas
+                            st.dataframe(df_cat, hide_index=True, use_container_width=True, column_config=cfg_cat)
+                    if ev_cat is not None and ev_cat.selection.rows:
+                        p_cat = cat["parametro"].iloc[ev_cat.selection.rows[0]]
+                        if st.session_state.get(f"exp_cat_ult_{chave_exp}") != p_cat:
+                            st.session_state[f"exp_cat_ult_{chave_exp}"] = p_cat
+                            st.session_state[sel_key] = p_cat
+                    if st.session_state.get(sel_key) not in opcoes_exp:
+                        st.session_state.pop(sel_key, None)
+                    param_sel = st.selectbox("📌 Parâmetro em análise", opcoes_exp, key=sel_key)
 
-                ia_key = f"ia_ref_{paciente_dash_sel}_{param_sel}"
-                if origem == "—" and ia_key in st.session_state:
-                    ref_min0, ref_max0 = st.session_state[ia_key]["min"], st.session_state[ia_key]["max"]
-                    unid = unid or st.session_state[ia_key].get("unid", "")
-                    origem = "IA"
+                    g = df_ex[df_ex["parametro"] == param_sel].sort_values("data").reset_index(drop=True)
+                    unid = str(g["unidade"].iloc[-1] or "")
+                    origem = g["origem_ref"].iloc[-1]
+                    ref_min0 = 0.0 if pd.isna(g["ref_min"].iloc[-1]) else float(g["ref_min"].iloc[-1])
+                    ref_max0 = 0.0 if pd.isna(g["ref_max"].iloc[-1]) else float(g["ref_max"].iloc[-1])
+                    ia_key = f"ia_ref_{paciente_dash_sel}_{param_sel}"
+                    if origem == "—" and ia_key in st.session_state:
+                        ref_min0, ref_max0 = st.session_state[ia_key]["min"], st.session_state[ia_key]["max"]
+                        unid = unid or st.session_state[ia_key].get("unid", "")
+                        origem = "IA"
 
-                with st.expander("⚙️ Ajustar Faixa de Referência"):
-                    st.caption({
-                        "laudo": "📄 Faixa lida do próprio laudo.",
-                        "padrão": f"📚 Faixa padrão genérica para {nome_especie}; a do seu laboratório pode ser diferente.",
-                        "IA": "✨ Sugerida pela IA — confirme com o veterinário.",
-                        "—": "Sem faixa conhecida para este parâmetro. Preencha abaixo ou peça uma sugestão à IA.",
-                    }[origem])
-                    col_ref1, col_ref2 = st.columns(2)
-                    with col_ref1:
-                        ref_min = st.number_input("Mínimo Saudável", value=ref_min0, step=0.1,
-                                                  key=f"rmin_{paciente_dash_sel}_{param_sel}_{origem}")
-                    with col_ref2:
-                        ref_max = st.number_input("Máximo Saudável", value=ref_max0, step=0.1,
-                                                  key=f"rmax_{paciente_dash_sel}_{param_sel}_{origem}")
-                    if origem == "—" and (tem_gemini or tem_groq):
-                        if st.button("🤖 Sugerir faixa com IA (opcional)", key=f"btn_ref_ia_{paciente_dash_sel}_{param_sel}"):
-                            prompt_ref = (
-                                f"Forneça a faixa de referência saudável padrão na medicina veterinária ({nome_especie}) "
-                                f"para o exame '{param_sel}'. Retorne APENAS um JSON no formato exato: "
-                                '{"min": 10.5, "max": 25.0, "unid": "mg/dL"}'
-                            )
-                            try:
-                                resp_ref = executar_ia_com_fallback(prompt_ref, json_mode=True)
-                                st.session_state[ia_key] = {
-                                    "min": float(para_numero(resp_ref.get("min")) or 0.0),
-                                    "max": float(para_numero(resp_ref.get("max")) or 0.0),
-                                    "unid": str(resp_ref.get("unid", "")),
-                                }
+                    with st.expander("⚙️ Faixa de referência: ajustar e guardar para este paciente"):
+                        st.caption(ROTULO_ORIGEM.get(origem, "") + (
+                            " — a do seu laboratório pode ser diferente." if origem == "padrão" else
+                            " — confirme com o veterinário." if origem == "IA" else
+                            " — preencha abaixo (ex.: peso ideal indicado pelo veterinário)." if origem == "—" else "."))
+                        col_ref1, col_ref2 = st.columns(2)
+                        with col_ref1:
+                            ref_min = st.number_input("Mínimo saudável", value=ref_min0, step=0.1,
+                                                      key=f"rmin_{paciente_dash_sel}_{param_sel}_{origem}")
+                        with col_ref2:
+                            ref_max = st.number_input("Máximo saudável", value=ref_max0, step=0.1,
+                                                      key=f"rmax_{paciente_dash_sel}_{param_sel}_{origem}")
+                        cb1, cb2, cb3 = st.columns(3)
+                        if cb1.button("💾 Guardar faixa", key=f"btn_salvar_faixa_{chave_exp}_{param_sel}",
+                                      disabled=not ref_valida(ref_min, ref_max), use_container_width=True,
+                                      help="Fica salva no histórico e vale para todas as análises deste paciente."):
+                            if salvar_registro(paciente_dash_sel, str(hoje_dash), "—", TIPO_FAIXA,
+                                               f"Faixa de referência de {param_sel}: {ref_min:g}–{ref_max:g} {unid}".strip(),
+                                               {param_sel: {"valor": None, "unidade": unid, "ref_min": ref_min, "ref_max": ref_max}}):
+                                st.toast("Faixa guardada!", icon="✅")
                                 st.rerun()
-                            except Exception as e:
-                                st.error(f"Não foi possível obter a faixa: {e}")
-
-                tem_faixa = ref_valida(ref_min, ref_max)
-                valor_atual = float(g["valor"].iloc[-1])
-                valor_anterior = float(g["valor"].iloc[-2]) if len(g) > 1 else None
-                data_atual_str = g["data"].iloc[-1].strftime(FORMATO_DATA_BR)
-                texto_unidade = f" ({unid})" if unid.strip() else ""
-                sufixo_gauge = f" {unid}" if unid.strip() else ""
-
-                st.markdown("<br>", unsafe_allow_html=True)
-                col_info, col_gauge = st.columns([1.2, 1], gap="medium")
-
-                with col_info:
-                    st.markdown("#### 🩺 Estado Atual")
-                    if valor_anterior is not None:
-                        st.metric(label=f"Exame de {data_atual_str}", value=f"{valor_atual:g}{sufixo_gauge}",
-                                  delta=f"{valor_atual - valor_anterior:.2f} (vs anterior)")
-                    else:
-                        st.metric(label=f"Exame de {data_atual_str}", value=f"{valor_atual:g}{sufixo_gauge}")
-
-                    situacao = classificar_valor(valor_atual, ref_min, ref_max)
-                    if situacao == "sem_ref":
-                        st.info("ℹ️ Ajuste a 'Faixa de Referência' acima para ver a análise automática.")
-                    elif situacao == "abaixo":
-                        st.error(f"**Atenção:** Valor abaixo do normal (Mín: {ref_min:g}) ⬇️")
-                    elif situacao == "acima":
-                        st.error(f"**Atenção:** Valor acima do normal (Máx: {ref_max:g}) ⬆️")
-                    else:
-                        st.success("**Excelente:** Valor dentro dos parâmetros saudáveis! ✅")
-
-                with col_gauge:
-                    if tem_faixa:
-                        limite_max_grafico = max(ref_max * 1.3, valor_atual * 1.2)
-                        passos = [
-                            {'range': [0, ref_min], 'color': "#ffb7a1"},
-                            {'range': [ref_min, ref_max], 'color': "#a1ffb7"},
-                            {'range': [ref_max, limite_max_grafico], 'color': "#ff9494"},
-                        ]
-                    else:
-                        limite_max_grafico = valor_atual * 1.5 if valor_atual > 0 else 1
-                        passos = []
-                    fig_gauge = go.Figure(go.Indicator(
-                        mode="gauge+number",
-                        value=valor_atual,
-                        number={'suffix': sufixo_gauge, 'font': {'size': 26}},
-                        gauge={
-                            'axis': {'range': [0, limite_max_grafico], 'tickwidth': 1},
-                            'bar': {'color': "rgba(0,0,0,0)"},
-                            'steps': passos,
-                            'threshold': {'line': {'color': "#1f77b4", 'width': 6}, 'thickness': 0.8, 'value': valor_atual},
-                        }
-                    ))
-                    fig_gauge.update_layout(margin=dict(l=15, r=15, t=15, b=15), height=200)
-                    st.plotly_chart(fig_gauge, use_container_width=True)
-
-                st.markdown("---")
-                st.markdown(f"#### 📈 Evolução de **{param_sel.upper()}**")
-                op1, op2 = st.columns(2)
-                det_tend = op1.checkbox("Linha de tendência", key=f"det_tend_{paciente_dash_sel}")
-                det_trat = op2.checkbox("Marcar início de tratamentos", value=True, key=f"det_trat_{paciente_dash_sel}")
-                cores_pts = [_COR_STATUS[classificar_valor(v, ref_min, ref_max)] for v in g["valor"]]
-                fig_line = go.Figure(go.Scatter(
-                    x=g["data"], y=g["valor"], mode="lines+markers",
-                    line=dict(color="#2E86C1", width=4, shape="spline"),
-                    marker=dict(size=11, color=cores_pts, line=dict(width=2, color="white")),
-                    fill="tozeroy", fillcolor="rgba(46, 134, 193, 0.15)",
-                    hovertemplate="%{x|%d/%m/%Y}<br>%{y} " + unid + "<extra></extra>",
-                ))
-                if tem_faixa:
-                    fig_line.add_hrect(
-                        y0=ref_min, y1=ref_max, line_width=0, fillcolor="green", opacity=0.08,
-                        annotation_text="Faixa Saudável", annotation_position="top left", annotation_font_color="green"
-                    )
-                fig_line.update_layout(
-                    xaxis_title="", yaxis_title=f"Valor{texto_unidade}", margin=dict(l=10, r=10, t=30, b=10),
-                    hovermode="x unified", xaxis=config_eixo_data(g["data"]),
-                    yaxis=dict(showgrid=True, gridcolor="rgba(200, 200, 200, 0.2)"),
-                    plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)"
-                )
-                reta_det = _reta_tendencia(list(g["data"]), [float(v) for v in g["valor"]]) if det_tend else None
-                if reta_det:
-                    fig_line.add_trace(go.Scatter(x=[reta_det[0], reta_det[1]], y=[reta_det[2], reta_det[3]], mode="lines",
-                                                  name="Tendência", line=dict(color="#7D3C98", width=2, dash="dash"), hoverinfo="skip"))
-                if det_trat and not trat_dash.empty:
-                    lo_d, hi_d = g["data"].min() - pd.Timedelta(days=45), g["data"].max() + pd.Timedelta(days=45)
-                    for _, t_ in trat_dash.iterrows():
-                        if lo_d <= pd.Timestamp(t_["inicio"]) <= hi_d:
-                            x_t = pd.Timestamp(t_["inicio"]).to_pydatetime()
-                            fig_line.add_shape(type="line", x0=x_t, x1=x_t, y0=0, y1=1, xref="x", yref="paper",
-                                               line=dict(color="rgba(125,60,152,0.55)", width=1.5, dash="dot"))
-                            fig_line.add_annotation(x=x_t, y=1.0, xref="x", yref="paper", text="💊 " + t_["medicamento"][:18],
-                                                    showarrow=False, yshift=12, font=dict(size=10))
-                st.plotly_chart(fig_line, use_container_width=True)
-                linha_t = tend[tend["parametro"] == param_sel]
-                if not linha_t.empty:
-                    lt = linha_t.iloc[0]
-                    partes = [f"**{ROTULO_EVOLUCAO[lt['evolucao']]}**"]
-                    if lt["n"] > 1 and lt["delta_pct"] is not None and not pd.isna(lt["delta_pct"]):
-                        partes.append(f"{lt['valor_ini']:g} → {lt['valor_fim']:g} ({lt['delta_pct']:+.1f}% desde {lt['data_ini'].strftime('%d/%m/%Y')})")
-                    if lt["inclinacao_mes"] is not None and not pd.isna(lt["inclinacao_mes"]):
-                        partes.append(f"ritmo {lt['inclinacao_mes']:+.1f}%/mês")
-                    if lt["pct_dentro"] is not None and not pd.isna(lt["pct_dentro"]):
-                        partes.append(f"{lt['pct_dentro']:.0f}% das medições dentro da faixa")
-                    st.caption(" · ".join(partes))
-
-                st.markdown("---")
-                tab_kpis, tab_dados, tab_ia = st.tabs(["📊 Máx & Mín", "📅 Tabela Bruta", "🧠 Ajuda da IA"])
-
-                with tab_kpis:
-                    col_max, col_min, col_media = st.columns(3)
-                    col_max.metric("Máximo Histórico", f"{g['valor'].max():g}{sufixo_gauge}")
-                    col_min.metric("Mínimo Histórico", f"{g['valor'].min():g}{sufixo_gauge}")
-                    col_media.metric("Média Geral", f"{g['valor'].mean():.2f}{sufixo_gauge}")
-
-                with tab_dados:
-                    df_exibicao = g[["data", "valor"]].copy()
-                    df_exibicao["data"] = df_exibicao["data"].dt.strftime(FORMATO_DATA_BR)
-                    df_exibicao.columns = ["Data", f"Valor Registado{texto_unidade}"]
-                    st.dataframe(df_exibicao, hide_index=True, use_container_width=True)
-
-                with tab_ia:
-                    st.markdown(f"**O que significa o parâmetro '{param_sel}'?**")
-                    expl_key = f"expl_{param_sel}"
-                    if expl_key not in st.session_state:
-                        if st.button("Gerar Explicação Médica (usa IA)", use_container_width=True, key=f"btn_expl_{param_sel}"):
-                            with st.spinner("A consultar literatura veterinária..."):
-                                prompt_explica = (
-                                    f"O utilizador está a ver o parâmetro sanguíneo/exame '{param_sel}' num dashboard veterinário. "
-                                    "Explique de forma muito resumida (máximo 3 parágrafos curtos) o que é este parâmetro, "
-                                    "qual a sua função no organismo do animal, e o que pode significar se estiver demasiado alto ou demasiado baixo."
+                        if origem == "personalizada" and cb2.button("🗑️ Remover faixa", key=f"btn_rem_faixa_{chave_exp}_{param_sel}",
+                                                                    use_container_width=True):
+                            if salvar_registro(paciente_dash_sel, str(hoje_dash), "—", TIPO_FAIXA,
+                                               f"Faixa personalizada de {param_sel} removida",
+                                               {param_sel: {"valor": None, "unidade": unid, "ref_min": None, "ref_max": None}}):
+                                st.rerun()
+                        if origem == "—" and (tem_gemini or tem_groq):
+                            if cb3.button("🤖 Sugerir (IA)", key=f"btn_ref_ia_{paciente_dash_sel}_{param_sel}", use_container_width=True):
+                                prompt_ref = (
+                                    f"Forneça a faixa de referência saudável padrão na medicina veterinária ({nome_especie}) "
+                                    f"para o exame '{param_sel}'. Retorne APENAS um JSON no formato exato: "
+                                    '{"min": 10.5, "max": 25.0, "unid": "mg/dL"}'
                                 )
                                 try:
-                                    st.session_state[expl_key] = executar_ia_com_fallback(prompt_explica, json_mode=False)
+                                    resp_ref = executar_ia_com_fallback(prompt_ref, json_mode=True)
+                                    st.session_state[ia_key] = {
+                                        "min": float(para_numero(resp_ref.get("min")) or 0.0),
+                                        "max": float(para_numero(resp_ref.get("max")) or 0.0),
+                                        "unid": str(resp_ref.get("unid", "")),
+                                    }
                                     st.rerun()
                                 except Exception as e:
-                                    st.error(f"Erro ao gerar explicação: {e}")
-                    else:
-                        st.info(st.session_state[expl_key])
+                                    st.error(f"Não foi possível obter a faixa: {e}")
+
+                    tem_faixa = ref_valida(ref_min, ref_max)
+                    est = estatisticas_parametro(g, ref_min, ref_max)
+                    valor_atual = float(g["valor"].iloc[-1])
+                    valor_anterior = float(g["valor"].iloc[-2]) if len(g) > 1 else None
+                    sufixo = f" {unid}" if unid.strip() else ""
+                    situacao = classificar_valor(valor_atual, ref_min, ref_max)
+                    linha_t = tend[tend["parametro"] == param_sel]
+
+                    st.markdown(f"### {param_sel}")
+                    st.caption(f"{g['grupo'].iloc[-1]} · {est['n']} medição(ões) · de {est['primeira'].strftime(FORMATO_DATA_BR)} "
+                               f"a {est['ultima'].strftime(FORMATO_DATA_BR)}" +
+                               (f" · faixa {ref_min:g}–{ref_max:g}{sufixo} ({ROTULO_ORIGEM.get(origem, origem)})" if tem_faixa
+                                else " · sem faixa de referência (defina acima para comparar)"))
+                    q1, q2, q3, q4 = st.columns(4)
+                    q1.metric(f"Último ({est['ultima'].strftime('%d/%m/%y')})", f"{valor_atual:g}{sufixo}",
+                              delta=f"{valor_atual - valor_anterior:+.2f} vs anterior" if valor_anterior is not None else None)
+                    q2.metric("Situação", ROTULO_STATUS[situacao].split(" ", 1)[1] if situacao != "sem_ref" else "Sem faixa")
+                    q3.metric("Variação total", f"{est['var_pct']:+.1f}%" if est["var_pct"] is not None and est["n"] > 1 else "—")
+                    q4.metric("Evolução", ROTULO_EVOLUCAO[linha_t.iloc[0]["evolucao"]].split(" ", 1)[1] if not linha_t.empty else "—")
+
+                    e1, e2, e3 = st.columns(3)
+                    opt_tend = e1.checkbox("Linha de tendência", key=f"exp_tend_{chave_exp}")
+                    opt_mm = e2.checkbox("Média móvel (3)", key=f"exp_mm_{chave_exp}")
+                    opt_rot = e3.checkbox("Valores nos pontos", value=len(g) <= 12, key=f"exp_rot_{chave_exp}")
+                    e4, e5 = st.columns(2)
+                    opt_trat = e4.checkbox("Marcar início de tratamentos", value=True, key=f"exp_trat_{chave_exp}")
+                    opt_even = e5.checkbox("Marcar consultas e receitas", key=f"exp_even_{chave_exp}")
+                    lo_e, hi_e = g["data"].min() - pd.Timedelta(days=45), g["data"].max() + pd.Timedelta(days=45)
+                    marcas_e = []
+                    if opt_trat and not trat_dash.empty:
+                        marcas_e = [(t_["inicio"], "💊 " + t_["medicamento"][:18]) for _, t_ in trat_dash.iterrows()
+                                    if lo_e <= pd.Timestamp(t_["inicio"]) <= hi_e]
+                    eventos_e = []
+                    if opt_even:
+                        for _, rr in df_pac_dash.iterrows():
+                            tp, dt_ev = str(rr.get("tipo_documento", "")), parse_data(rr.get("data"))
+                            if dt_ev and lo_e <= pd.Timestamp(dt_ev) <= hi_e:
+                                if re.search(r"receita", tp, re.I):
+                                    eventos_e.append((dt_ev, "💊"))
+                                elif re.search(r"consulta", tp, re.I):
+                                    eventos_e.append((dt_ev, "🩺"))
+                    st.plotly_chart(construir_fig_parametro(g, unid, ref_min, ref_max, opt_tend, opt_mm, opt_rot, marcas_e, eventos_e),
+                                    use_container_width=True, config=CONFIG_PLOTLY)
+                    st.caption("Use os botões 1m/3m/6m/1a/tudo, arraste o mini-mapa embaixo ou dê zoom com a roda do mouse. "
+                               "Passe o cursor num ponto para ver a data, o Δ e o documento de origem.")
+
+                    tab_med, tab_est, tab_sit, tab_ia = st.tabs(["📅 Medições por data", "📊 Estatísticas", "🎯 Situação atual", "🧠 Ajuda da IA"])
+
+                    with tab_med:
+                        dif_dias = g["data"].diff().dt.days
+                        dfm = pd.DataFrame({
+                            "Data": g["data"].dt.strftime(FORMATO_DATA_BR),
+                            "Valor": [f"{v:g}{sufixo}" for v in g["valor"]],
+                            "Situação": [ROTULO_STATUS[classificar_valor(v, ref_min, ref_max)] for v in g["valor"]],
+                            "Δ vs anterior": [f"{d:+g}" if pd.notna(d) else "—" for d in g["valor"].diff()],
+                            "Δ %": [f"{(v / a - 1) * 100:+.1f}%" if pd.notna(a) and a else "—"
+                                    for v, a in zip(g["valor"], g["valor"].shift())],
+                            "Dias desde a anterior": [f"{int(d)}" if pd.notna(d) else "—" for d in dif_dias],
+                            "Documento de origem": g["documento"],
+                        }).iloc[::-1]
+                        st.dataframe(dfm, hide_index=True, use_container_width=True)
+                        st.download_button("📥 Baixar este parâmetro (CSV)", data=dfm.to_csv(sep=";", index=False).encode("utf-8-sig"),
+                                           file_name=f"{param_sel}_{paciente_dash_sel}.csv".replace(" ", "_"), mime="text/csv",
+                                           use_container_width=True)
+
+                    with tab_est:
+                        def _fmt(x, f="{:.2f}"):
+                            return f.format(x) if x is not None and not pd.isna(x) else "—"
+                        st.dataframe(pd.DataFrame([
+                            ("Medições", str(est["n"])),
+                            ("Período", f"{est['primeira'].strftime(FORMATO_DATA_BR)} → {est['ultima'].strftime(FORMATO_DATA_BR)}"),
+                            ("Mínimo", f"{est['min'][0]:g}{sufixo} em {est['min'][1].strftime(FORMATO_DATA_BR)}"),
+                            ("Máximo", f"{est['max'][0]:g}{sufixo} em {est['max'][1].strftime(FORMATO_DATA_BR)}"),
+                            ("Média", _fmt(est["media"]) + sufixo), ("Mediana", _fmt(est["mediana"]) + sufixo),
+                            ("Desvio padrão", _fmt(est["desvio"])),
+                            ("Coeficiente de variação", _fmt(est["cv"], "{:.1f}%")),
+                            ("Intervalo médio entre medições", _fmt(est["intervalo_medio"], "{:.0f} dias")),
+                            ("Maior intervalo sem medir", _fmt(est["maior_intervalo"], "{:.0f} dias")),
+                            ("Medições dentro da faixa", _fmt(est["pct_dentro"], "{:.0f}%")),
+                            ("Variação total", f"{est['var_total']:+g}{sufixo}" + (f" ({est['var_pct']:+.1f}%)" if est["var_pct"] is not None else "")),
+                        ], columns=["Indicador", "Valor"]), hide_index=True, use_container_width=True)
+
+                    with tab_sit:
+                        col_info, col_gauge = st.columns([1.2, 1], gap="medium")
+                        with col_info:
+                            if situacao == "sem_ref":
+                                st.info("ℹ️ Defina a faixa de referência acima para ver a análise automática.")
+                            elif situacao == "abaixo":
+                                st.error(f"**Atenção:** valor abaixo do normal (mín.: {ref_min:g}) ⬇️")
+                            elif situacao == "acima":
+                                st.error(f"**Atenção:** valor acima do normal (máx.: {ref_max:g}) ⬆️")
+                            else:
+                                st.success("**Excelente:** valor dentro dos parâmetros saudáveis! ✅")
+                        with col_gauge:
+                            if tem_faixa:
+                                limite_max_grafico = max(ref_max * 1.3, valor_atual * 1.2)
+                                passos = [{'range': [0, ref_min], 'color': "#ffb7a1"}, {'range': [ref_min, ref_max], 'color': "#a1ffb7"},
+                                          {'range': [ref_max, limite_max_grafico], 'color': "#ff9494"}]
+                            else:
+                                limite_max_grafico = valor_atual * 1.5 if valor_atual > 0 else 1
+                                passos = []
+                            fig_gauge = go.Figure(go.Indicator(
+                                mode="gauge+number", value=valor_atual, number={'suffix': sufixo, 'font': {'size': 26}},
+                                gauge={'axis': {'range': [0, limite_max_grafico], 'tickwidth': 1}, 'bar': {'color': "rgba(0,0,0,0)"},
+                                       'steps': passos, 'threshold': {'line': {'color': "#1f77b4", 'width': 6}, 'thickness': 0.8, 'value': valor_atual}}))
+                            fig_gauge.update_layout(margin=dict(l=15, r=15, t=15, b=15), height=200)
+                            st.plotly_chart(fig_gauge, use_container_width=True)
+
+                    with tab_ia:
+                        st.markdown(f"**O que significa o parâmetro '{param_sel}'?**")
+                        expl_key = f"expl_{param_sel}"
+                        if expl_key not in st.session_state:
+                            if st.button("Gerar Explicação Médica (usa IA)", use_container_width=True, key=f"btn_expl_{param_sel}"):
+                                with st.spinner("A consultar literatura veterinária..."):
+                                    prompt_explica = (
+                                        f"O utilizador está a ver o parâmetro sanguíneo/exame '{param_sel}' num dashboard veterinário. "
+                                        "Explique de forma muito resumida (máximo 3 parágrafos curtos) o que é este parâmetro, "
+                                        "qual a sua função no organismo do animal, e o que pode significar se estiver demasiado alto ou demasiado baixo."
+                                    )
+                                    try:
+                                        st.session_state[expl_key] = executar_ia_com_fallback(prompt_explica, json_mode=False)
+                                        st.rerun()
+                                    except Exception as e:
+                                        st.error(f"Erro ao gerar explicação: {e}")
+                        else:
+                            st.info(st.session_state[expl_key])
 
             # ---------- TABELA COMPLETA ----------
             with aba_tabela:
