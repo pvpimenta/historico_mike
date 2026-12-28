@@ -38,7 +38,7 @@ except ImportError:
 
 st.set_page_config(page_title="Relatório do Pet", page_icon="🐕", layout="wide")
 
-VERSAO_APP = "2.1 - Duplicatas, gráficos sob escolha e análise cruzada"
+VERSAO_APP = "2.2 - Relatório em PDF, restauração de backup, lembretes e correções"
 
 # ==========================================
 # DATAS: PADRÃO BRASILEIRO (DD/MM/AAAA)
@@ -47,6 +47,10 @@ VERSAO_APP = "2.1 - Duplicatas, gráficos sob escolha e análise cruzada"
 # Na tela, nos relatórios, tabelas e gráficos aparecem SEMPRE como DD/MM/AAAA.
 FORMATO_DATA_BR = "%d/%m/%Y"
 _FORMATOS_ENTRADA = ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%d/%m/%y")
+
+def _hoje_br():
+    """Data de hoje no horário de Brasília (o servidor costuma estar em UTC)."""
+    return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=-3))).date()
 
 def parse_data(valor):
     """Converte ISO, DD/MM/AAAA, date, datetime ou Timestamp em datetime.date (ou None)."""
@@ -423,6 +427,88 @@ def gerar_backup_json(df=None):
         return df.to_json(orient="records", indent=2, force_ascii=False)
     return None
 
+_COLUNAS_BACKUP = ("paciente", "data", "medico", "tipo_documento", "resumo", "parametros", "itens", "created_at")
+
+def _chave_registro(r):
+    """Identidade de um registro para não restaurar o mesmo duas vezes."""
+    data = parse_data(r.get("data"))
+    return (_s(r.get("paciente")), data.isoformat() if data else _s(r.get("data")), _s(r.get("tipo_documento")),
+            _s(r.get("medico")), _s(r.get("resumo")), tuple(sorted(_assinatura_valores(r.get("parametros")))))
+
+def registros_a_restaurar(texto_backup, df_atual):
+    """Lê um backup (JSON) e devolve só os registros que ainda não estão no banco."""
+    lista = json.loads(texto_backup)
+    if not isinstance(lista, list):
+        raise ValueError("O arquivo não é um backup do Relatório do Pet (esperava uma lista de registros).")
+    existentes = set() if df_atual is None or df_atual.empty else {_chave_registro(r) for _, r in df_atual.iterrows()}
+    novos = []
+    for r in lista:
+        if not isinstance(r, dict) or not _s(r.get("paciente")) or not parse_data(r.get("data")):
+            continue
+        chave = _chave_registro(r)
+        if chave in existentes:
+            continue
+        existentes.add(chave)
+        dados = {k: r[k] for k in _COLUNAS_BACKUP if r.get(k) is not None}
+        dados["data"] = parse_data(dados["data"]).isoformat()
+        if not isinstance(dados.get("created_at", ""), str):
+            dados.pop("created_at")
+        novos.append(dados)
+    return novos
+
+def restaurar_registros(novos):
+    """Insere um a um; devolve (quantos entraram, erros)."""
+    ok, erros = 0, []
+    for dados in novos:
+        try:
+            try:
+                supabase.table("historico").insert(dados).execute()
+            except Exception as e:
+                if "itens" not in dados or not _erro_coluna_itens(e):
+                    raise
+                supabase.table("historico").insert({k: v for k, v in dados.items() if k != "itens"}).execute()
+                _marcar_coluna_itens_ausente()
+            ok += 1
+        except Exception as e:
+            erros.append(str(e)[:150])
+    _buscar_historico.clear()
+    return ok, erros
+
+def gerar_ics(titulo, inicio, descricao=""):
+    """Evento com alarme, que abre no calendário do iPhone, Android ou computador."""
+    def esc(t):
+        return str(t).replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\r", "").replace("\n", "\\n")
+    fmt = "%Y%m%dT%H%M%S"
+    uid = hashlib.sha1(f"{titulo}{inicio}".encode("utf-8")).hexdigest()
+    linhas = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Relatorio do Pet//PT", "BEGIN:VEVENT", f"UID:{uid}@relatoriodopet",
+              f"DTSTAMP:{datetime.datetime.now(datetime.timezone.utc).strftime(fmt)}Z", f"DTSTART:{inicio.strftime(fmt)}",
+              f"DTEND:{(inicio + datetime.timedelta(minutes=30)).strftime(fmt)}", f"SUMMARY:{esc(titulo)}",
+              f"DESCRIPTION:{esc(descricao)}", "BEGIN:VALARM", "ACTION:DISPLAY", f"DESCRIPTION:{esc(titulo)}",
+              "TRIGGER:PT0M", "END:VALARM", "END:VEVENT", "END:VCALENDAR"]
+    return "\r\n".join(linhas) + "\r\n"
+
+def link_google_agenda(titulo, inicio, descricao=""):
+    fmt = "%Y%m%dT%H%M%S"
+    q = urllib.parse.urlencode({"action": "TEMPLATE", "text": titulo, "details": descricao, "ctz": "America/Sao_Paulo",
+                                "dates": f"{inicio.strftime(fmt)}/{(inicio + datetime.timedelta(minutes=30)).strftime(fmt)}"})
+    return "https://calendar.google.com/calendar/render?" + q
+
+def lembretes_do_paciente(df, paciente):
+    """Lembretes salvos, com data e hora (a hora fica no começo das observações)."""
+    saida = []
+    if df is None or df.empty or not {"paciente", "tipo_documento"}.issubset(df.columns):
+        return saida
+    for _, r in df.iterrows():
+        tipo, data = _s(r.get("tipo_documento")), parse_data(r.get("data"))
+        if _s(r.get("paciente")) != paciente or not tipo.startswith("Lembrete:") or not data:
+            continue
+        notas = _s(r.get("resumo"))
+        m = re.match(r"⏰ (\d{2}):(\d{2})(?: · )?", notas)
+        hora = datetime.time(int(m.group(1)), int(m.group(2))) if m else datetime.time(12, 0)
+        saida.append({"id": r.get("id"), "item": tipo[len("Lembrete:"):].strip(), "data": data, "hora": hora,
+                      "notas": notas[m.end():] if m else notas})
+    return sorted(saida, key=lambda x: (x["data"], x["hora"]))
+
 # ==========================================
 # FUNÇÕES DE GERAR RELATÓRIO (PDF / TEXTO)
 # ==========================================
@@ -432,7 +518,7 @@ def construir_texto_relatorio(paciente, data_inicio, data_fim, incluir_resumo, i
     linhas.append(f"       RELATÓRIO CLÍNICO VETERINÁRIO - {paciente.upper()}")
     linhas.append("==================================================")
     linhas.append(f"Período: {formatar_data_br(data_inicio)} até {formatar_data_br(data_fim)}")
-    linhas.append(f"Data de Emissão: {formatar_data_br(datetime.date.today())}")
+    linhas.append(f"Data de Emissão: {formatar_data_br(_hoje_br())}")
     linhas.append("--------------------------------------------------\n")
 
     if incluir_resumo and resumo_ia:
@@ -446,8 +532,8 @@ def construir_texto_relatorio(paciente, data_inicio, data_fim, incluir_resumo, i
         if not df_periodo.empty:
             for idx, row in df_periodo.iterrows():
                 linhas.append(f"🗓️ Data: {formatar_data_br(row['data'])} | Tipo: {row['tipo_documento']}")
-                linhas.append(f"🏥 Local/Médico: {row['medico']}")
-                linhas.append(f"📝 Detalhes: {row['resumo']}")
+                linhas.append(f"🏥 Local/Médico: {_s(row['medico']) or '—'}")
+                linhas.append(f"📝 Detalhes: {_s(row['resumo']) or '—'}")
 
                 params = row.get("parametros")
                 if isinstance(params, str):
@@ -459,7 +545,7 @@ def construir_texto_relatorio(paciente, data_inicio, data_fim, incluir_resumo, i
                     linhas.append("📊 Parâmetros:")
                     for k, v in params.items():
                         if isinstance(v, dict) and "valor" in v:
-                            ref = f" (Ref: {v.get('ref_min')} a {v.get('ref_max')})" if v.get('ref_min') else ""
+                            ref = f" (Ref: {v.get('ref_min')} a {v.get('ref_max')})" if v.get('ref_min') is not None and v.get('ref_max') is not None else ""
                             linhas.append(f"   - {k}: {v['valor']} {v.get('unidade', '')}{ref}")
                         else:
                             linhas.append(f"   - {k}: {v}")
@@ -471,11 +557,13 @@ def construir_texto_relatorio(paciente, data_inicio, data_fim, incluir_resumo, i
 
 def limpar_texto_pdf(texto):
     substituicoes = {
-        "📌": "-> ", "📋": "-> ", "🗓️": "Data: ", "🏥": "Local: ",
-        "📝": "Obs: ", "📊": "Params: ", "🐶": "", "🩺": "", "☁️": "", "✨": ""
+        "📌": "-> ", "📋": "-> ", "🗓️ ": "", "🏥 ": "",
+        "📝 ": "", "📊 ": "", "🐶": "", "🩺": "", "☁️": "", "✨": ""
     }
+    substituicoes.update({"–": "-", "—": "-", "“": '"', "”": '"', "‘": "'", "’": "'", "•": "-",
+                          "→": "->", "≥": ">=", "≤": "<=", "…": "...", "**": ""})
     for emoji, text_sub in substituicoes.items():
-        texto = texto.replace(emoji, text_sub)
+        texto = str(texto).replace(emoji, text_sub)
     return re.sub(r'[^\x00-\xFF]', '', texto)
 
 def gerar_pdf_bytes(texto_relatorio):
@@ -532,14 +620,14 @@ def gerar_pdf_bytes(texto_relatorio):
 # ==========================================
 def image_to_base64(image):
     buffered = BytesIO()
-    image = image.convert("RGB")
+    image = ImageOps.exif_transpose(image).convert("RGB")
     image.save(buffered, format="JPEG")
     return base64.b64encode(buffered.getvalue()).decode()
 
 def calcular_idade(data_nascimento):
     if not data_nascimento:
         return ""
-    hoje = datetime.date.today()
+    hoje = _hoje_br()
     anos = hoje.year - data_nascimento.year
     meses = hoje.month - data_nascimento.month
     dias = hoje.day - data_nascimento.day
@@ -593,6 +681,12 @@ def carregar_perfil(nome_pet):
         return {}
 
 
+def especie_do_paciente(nome_pet):
+    """Espécie pelo perfil do PRÓPRIO paciente (não pelo que está aberto na barra lateral)."""
+    perfil = carregar_perfil(nome_pet)
+    return detectar_especie(perfil.get("raca", "") if isinstance(perfil, dict) else "")
+
+
 def carregar_catalogo_parametros(nome_pet):
     """Lê o catálogo permanente de parâmetros do perfil do paciente."""
     perfil = carregar_perfil(nome_pet)
@@ -636,7 +730,7 @@ def _chave_param(txt):
     (assim 'peso_kg' = 'peso kg' e 'Albumina / Globulina' = 'albumina/globulina')."""
     return re.sub(r"\s*/\s*", "/", _chave(str(txt).replace("_", " ")))
 
-def para_numero(valor):
+def para_numero(valor, ponto_decimal=False):
     """Converte '12,5', '7.500', '< 0,5', 12 ou '14.2 g/dL' em float (ou None)."""
     if valor is None or isinstance(valor, bool):
         return None
@@ -650,7 +744,8 @@ def para_numero(valor):
         t = t.replace(".", "").replace(",", ".")
     elif "," in t:
         t = t.replace(",", ".")
-    elif re.fullmatch(r"-?\d{1,3}(?:\.\d{3})+", t) and not t.lstrip("-").startswith("0."):
+    elif (not ponto_decimal and re.fullmatch(r"-?\d{1,3}(?:\.\d{3})+", t)
+          and not t.lstrip("-").startswith("0.")):
         t = t.replace(".", "")          # 7.500 -> 7500 (milhar no padrão brasileiro)
     try:
         return float(t)
@@ -877,8 +972,14 @@ def _ajustar_escala(nome, valor, unid):
             return float(milesimos), unid or "/µL", 1000
     return valor, unid, 1
 
+_RE_GATO = re.compile(r"\b(gat[oa]s?|gatinh[oa]s?|felin[oa]s?|cat|persa|siames|siamesa|maine coon|angora|sphynx|ragdoll|british shorthair)\b")
+_RE_CAO = re.compile(r"\b(cao|caes|cachorr[oa]|canin[oa]|dog)\b")
+
 def detectar_especie(texto):
-    return "gato" if re.search(r"\b(gat|felin|cat)", _chave(texto or "")) else "cao"
+    t = _chave(texto or "")
+    if _RE_CAO.search(t):            # "Cão ..." escrito explicitamente vence o nome da raça
+        return "cao"
+    return "gato" if _RE_GATO.search(t) else "cao"
 
 def ref_valida(rmin, rmax):
     try:
@@ -908,12 +1009,15 @@ def classificar_valor(valor, rmin, rmax):
         return "acima"
     return "normal"
 
-def extrair_valor_param(bruto):
+_RE_PONTO_DECIMAL = re.compile(r"densidade|relacao|creatinina|\bph\b|\bu?pc\b|\brpc\b")
+
+def extrair_valor_param(bruto, nome=""):
     """Aceita {'valor':..,'unidade':..,'ref_min':..,'ref_max':..} ou um número simples."""
+    dec = bool(nome) and bool(_RE_PONTO_DECIMAL.search(_chave_param(nome)))
     if isinstance(bruto, dict):
-        return (para_numero(bruto.get("valor")), str(bruto.get("unidade") or "").strip(),
-                para_numero(bruto.get("ref_min")), para_numero(bruto.get("ref_max")))
-    return para_numero(bruto), "", None, None
+        return (para_numero(bruto.get("valor"), dec), str(bruto.get("unidade") or "").strip(),
+                para_numero(bruto.get("ref_min"), dec), para_numero(bruto.get("ref_max"), dec))
+    return para_numero(bruto, dec), "", None, None
 
 def _iterar_parametros(params):
     """Itera parâmetros sem descartar repetições quando a origem é uma lista ou JSON."""
@@ -942,7 +1046,7 @@ def detectar_duplicidades_parametros(params):
     """
     vistos, duplicados = {}, []
     for nome, bruto in _iterar_parametros(params):
-        valor, _, _, _ = extrair_valor_param(bruto)
+        valor, _, _, _ = extrair_valor_param(bruto, nome)
         if valor is None:
             continue
         nome_pad = normalizar_nome_parametro(nome)
@@ -968,7 +1072,7 @@ def normalizar_parametros(params):
     """
     saida, vistos = {}, set()
     for nome, bruto in _iterar_parametros(params):
-        valor, unid, rmin, rmax = extrair_valor_param(bruto)
+        valor, unid, rmin, rmax = extrair_valor_param(bruto, nome)
         if valor is None:
             continue
         nome_pad = normalizar_nome_parametro(nome)
@@ -1062,9 +1166,6 @@ def remover_parametro_personalizado(nome, nome_pet):
 # ==========================================
 # ITENS ESTRUTURADOS DA RECEITA (medicamentos, achados, retornos)
 # ==========================================
-def _hoje_br():
-    return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=-3))).date()
-
 def _s(v):
     if v is None or (isinstance(v, float) and math.isnan(v)):
         return ""
@@ -1077,20 +1178,29 @@ def parse_intervalo_horas(texto):
     t = _chave(_s(texto))
     if not t:
         return None
+    fator = lambda u: 1 if u.startswith("h") else 24 if u.startswith("d") else 168
     m = re.search(r"(\d+(?:[.,]\d+)?)\s*h?\s*(?:em|/)\s*\1\s*h", t)           # '12h em 12h', '8/8h'
     if m:
         return float(m.group(1).replace(",", "."))
+    m = re.search(r"\b(\d+)\s*(?:em|/)\s*\1\s*(horas?|dias?|semanas?)\b", t)     # 'de 3 em 3 dias'
+    if m:
+        return float(m.group(1)) * fator(m.group(2))
     m = re.search(r"\b(sid|bid|tid|qid)\b", t)                                   # siglas veterinárias
     if m:
         return {"sid": 24.0, "bid": 12.0, "tid": 8.0, "qid": 6.0}[m.group(1)]
-    m = re.search(r"\b(?:a cada|cada|de)\s+(\d+(?:[.,]\d+)?)\s*(horas?|hrs?|h|dias?|semanas?)\b", t)
+    m = re.search(r"\bq\s?(\d+)\s?h\b", t)                                        # 'q12h'
     if m:
-        n, u = float(m.group(1).replace(",", ".")), m.group(2)
-        return n * (1 if u.startswith("h") else 24 if u.startswith("d") else 168)
+        return float(m.group(1))
+    m = re.search(r"\b(?:a cada|cada)\s+(\d+(?:[.,]\d+)?)\s*(horas?|hrs?|h|dias?|semanas?)\b", t)
+    if m:
+        return float(m.group(1).replace(",", ".")) * fator(m.group(2))
     m = re.search(r"\b(\d+|uma?|dois|duas|tres|quatro)\s*(?:x|vez(?:es)?)\s*(?:ao|por|/|na|no)?\s*(dia|semana|mes)", t)
     if m:
         n = int(m.group(1)) if m.group(1).isdigit() else _NUMEROS_EXTENSO[m.group(1)]
         return {"dia": 24, "semana": 168, "mes": 720}[m.group(2)] / max(n, 1)
+    m = re.search(r"\bde\s+(\d+(?:[.,]\d+)?)\s*(horas?|hrs?|h)\b", t)           # 'de 8 horas' ('de 7 dias' é duração)
+    if m:
+        return float(m.group(1).replace(",", "."))
     if re.search(r"diari[oa]|todos os dias", t):
         return 24.0
     if re.search(r"semanal|toda semana", t):
@@ -1237,6 +1347,9 @@ def montar_tratamentos(df_hist):
                     t = fim_seg
                 else:                                     # "até a reavaliação" / contínuo
                     fim_seg = reav if reav and reav > t else t + datetime.timedelta(days=14)
+                    texto_uso = _chave(f"{m.get('uso', '')} {m.get('observacao', '')} {f.get('frequencia', '')}")
+                    if "continu" in texto_uso and not (reav and reav > t):
+                        fim_seg = max(fim_seg, _hoje_br() + datetime.timedelta(days=30))
                     segmentos.append({"fase": f, "ini": t, "fim": fim_seg, "definido": False})
                     aberto, t = True, fim_seg
                     break
@@ -1276,8 +1389,11 @@ def calendario_doses(trat, max_dias=60):
     todos = sorted({d for v in por_med.values() for d in v})
     if not todos:
         return pd.DataFrame(), sorted(set(sem_freq))
-    fim = min(todos[-1], todos[0] + datetime.timedelta(days=max_dias - 1))
-    idx = [todos[0] + datetime.timedelta(days=k) for k in range((fim - todos[0]).days + 1)]
+    ini = todos[0]
+    if todos[-1] >= _hoje_br():                      # tratamento longo: a janela acompanha o dia de hoje
+        ini = max(ini, _hoje_br() - datetime.timedelta(days=7))
+    fim = min(todos[-1], ini + datetime.timedelta(days=max_dias - 1))
+    idx = [ini + datetime.timedelta(days=k) for k in range((fim - ini).days + 1)]
     df = pd.DataFrame({m: [f"{v[d]}×" if d in v else "" for d in idx] for m, v in por_med.items()}, index=idx)
     return df, sorted(set(sem_freq))
 
@@ -1386,7 +1502,7 @@ def grupos_duplicados(df_hist, paciente):
 def resumir_parametros(params):
     partes = []
     for nome, bruto in _como_dict(params).items():
-        valor, unid, rmin, rmax = extrair_valor_param(bruto)
+        valor, unid, rmin, rmax = extrair_valor_param(bruto, nome)
         if valor is None:
             continue
         txt = f"{normalizar_nome_parametro(nome)}: {valor:g} {unid}".strip()
@@ -1402,7 +1518,7 @@ def tabela_conferencia(params, especie="cao"):
     ou valor absurdamente fora do esperado = provável troca de linha)."""
     linhas = []
     for nome, bruto in _como_dict(params).items():
-        valor, unid, rmin, rmax = extrair_valor_param(bruto)
+        valor, unid, rmin, rmax = extrair_valor_param(bruto, nome)
         if valor is None:
             continue
         nome_pad = normalizar_nome_parametro(nome)
@@ -1489,7 +1605,7 @@ def montar_df_exames(df_hist, especie="cao"):
         if not data or not (params or achados):
             continue
         for nome, bruto in params.items():
-            valor, unid, rmin, rmax = extrair_valor_param(bruto)
+            valor, unid, rmin, rmax = extrair_valor_param(bruto, nome)
             if valor is None:
                 continue
             nome_pad = normalizar_nome_parametro(nome)
@@ -2041,12 +2157,50 @@ _TERMOS_LITERATURA_VET = {
     "Cálcio": "hypercalcemia hypocalcemia calcium",
     "Potássio": "hyperkalemia hypokalemia potassium",
     "Sódio": "hypernatremia hyponatremia sodium",
+    "VCM": "mean corpuscular volume microcytosis macrocytosis",
+    "HCM": "mean corpuscular hemoglobin",
+    "CHCM": "mean corpuscular hemoglobin concentration hypochromia",
+    "Segmentados": "neutrophilia neutropenia leukogram",
+    "Neutrófilos Segmentados": "neutrophilia neutropenia leukogram",
+    "Bastonetes": "band neutrophils left shift",
+    "Neutrófilos Bastonetes": "band neutrophils left shift",
+    "Monócitos": "monocytosis leukogram",
+    "Eosinófilos": "eosinophilia eosinopenia",
+    "Basófilos": "basophilia",
+    "Colesterol": "hypercholesterolemia hypocholesterolemia cholesterol",
+    "Cálcio Iônico": "ionized calcium hypercalcemia hypocalcemia",
+    "pH Urinário": "urine pH",
+    "Peso": "body weight loss weight gain body condition",
+    "Temperatura": "fever hypothermia body temperature",
+    "Frequência Cardíaca": "tachycardia bradycardia heart rate",
+    "Frequência Respiratória": "tachypnea respiratory rate",
+    "Pressão Arterial Diastólica": "diastolic blood pressure hypertension",
 }
+
+# Nomes de medicamentos em português -> inglês (as bases científicas são em inglês)
+_MEDICAMENTOS_EN = {
+    "deflazacorte": "deflazacort", "prednisolona": "prednisolone", "prednisona": "prednisone",
+    "dexametasona": "dexamethasone", "anlodipino": "amlodipine", "amlodipino": "amlodipine",
+    "furosemida": "furosemide", "espironolactona": "spironolactone", "amoxicilina": "amoxicillin",
+    "cefalexina": "cephalexin", "doxiciclina": "doxycycline", "enrofloxacina": "enrofloxacin",
+    "metronidazol": "metronidazole", "omeprazol": "omeprazole", "gabapentina": "gabapentin",
+    "fenobarbital": "phenobarbital", "levotiroxina": "levothyroxine", "pimobendana": "pimobendan",
+    "telmisartana": "telmisartan", "enalapril": "enalapril", "benazepril": "benazepril",
+}
+
+def _medicamento_en(nome):
+    base = _chave(re.sub(r"\(.*?\)|\d.*$", "", str(nome)))
+    return _MEDICAMENTOS_EN.get(base, nome)
+
+def _nome_para_literatura(parametro):
+    """Tira '[unidade]' e '(%)/(absoluto)' antes de procurar o termo em inglês."""
+    nome = re.sub(r"\s+\[[^]]+\]$", "", str(parametro)).strip()
+    nome = re.sub(r"\s*\((?:%|abs[^)]*|relat[^)]*)\)$", "", nome, flags=re.I)
+    return _TERMOS_LITERATURA_VET.get(nome, nome)
 
 
 def termos_busca_veterinaria(parametro, situacao, especie):
-    nome_base = re.sub(r"\s+\[[^]]+\]$", "", str(parametro)).strip()
-    base = _TERMOS_LITERATURA_VET.get(nome_base, nome_base)
+    base = _nome_para_literatura(parametro)
     direcao = "increased elevated high" if situacao == "acima" else (
         "decreased low" if situacao == "abaixo" else "clinical significance interpretation")
     taxon = "cat OR feline" if especie == "gato" else "dog OR canine"
@@ -2375,9 +2529,6 @@ def cruzar_medicamentos_parametros(df_ex, meds, parametros):
                            "Δ %": (vd - va) / abs(va) * 100 if va else None, "Em relação à faixa": rel})
     return pd.DataFrame(linhas, columns=colunas)
 
-def _nome_base_param(parametro):
-    return re.sub(r"\s+\[[^]]+\]$", "", str(parametro)).strip()
-
 def buscar_literatura_cruzada(alterados, meds, especie, max_params=5, por_param=3, por_med=2, max_meds=3):
     """Busca artigos para (1) cada parâmetro alterado, (2) o padrão combinado dos dois mais alterados e
     (3) cada medicamento escolhido. Falhas de uma consulta não derrubam as demais.
@@ -2386,12 +2537,12 @@ def buscar_literatura_cruzada(alterados, meds, especie, max_params=5, por_param=
     topo = alterados[:max_params]
     consultas = [(a["parametro"], termos_busca_veterinaria(a["parametro"], a["situacao"], especie), por_param) for a in topo]
     if len(topo) >= 2:
-        b1, b2 = (_TERMOS_LITERATURA_VET.get(_nome_base_param(a["parametro"]), _nome_base_param(a["parametro"])) for a in topo[:2])
+        b1, b2 = (_nome_para_literatura(a["parametro"]) for a in topo[:2])
         consultas.append((f"padrão combinado: {topo[0]['parametro']} + {topo[1]['parametro']}",
                           f"({b1}) AND ({b2}) AND ({taxon})", 3))
     for m in meds[:max_meds]:
         consultas.append((f"medicamento: {m['medicamento']}",
-                          f"({m['medicamento']}) AND (adverse effects OR laboratory OR hematology OR serum biochemistry) AND ({taxon})",
+                          f"({_medicamento_en(m['medicamento'])}) AND (adverse effects OR laboratory OR hematology OR serum biochemistry) AND ({taxon})",
                           por_med))
     artigos, vistos, erros = [], set(), []
     for rotulo, consulta, limite in consultas:
@@ -2539,8 +2690,9 @@ def renderizar_analise_cruzada(paciente, especie, df_ex, df_hist_pac, tend):
 
     nomes = [x["parametro"] for x in alterados]
     chave_p = f"lit_cruz_params_{paciente}"
+    st.session_state.setdefault(chave_p, nomes[:6])
     _limpar_multiselect(chave_p, nomes)
-    escolhidos = st.multiselect("Parâmetros incluídos no cruzamento (máximo 6)", nomes, default=nomes[:6], key=chave_p)
+    escolhidos = st.multiselect("Parâmetros incluídos no cruzamento (máximo 6)", nomes, key=chave_p)
     if len(escolhidos) > 6:
         st.warning("Mais de 6 parâmetros: usando os 6 mais distantes da faixa.")
     sel = [x for x in alterados if x["parametro"] in escolhidos][:6]
@@ -2556,9 +2708,9 @@ def renderizar_analise_cruzada(paciente, especie, df_ex, df_hist_pac, tend):
         for m in meds:
             rotulos[f"{m['medicamento']} · {m['dose'] or 'dose não informada'} · início {m['_ini'].strftime(FORMATO_DATA_BR)}"] = m
         chave_m = f"lit_cruz_meds_{paciente}"
+        st.session_state.setdefault(chave_m, [r for r, m in rotulos.items() if m["em_uso_na_ultima_coleta"]])
         _limpar_multiselect(chave_m, list(rotulos))
-        padrao_m = [r for r, m in rotulos.items() if m["em_uso_na_ultima_coleta"]]
-        esc_m = st.multiselect("Medicamentos incluídos no cruzamento", list(rotulos), default=padrao_m, key=chave_m,
+        esc_m = st.multiselect("Medicamentos incluídos no cruzamento", list(rotulos), key=chave_m,
                                help="Já vêm marcados os que estavam em uso na data do exame mais recente. "
                                     "Inclua outros se quiser ver o antes e depois do início de cada um.")
         meds_sel = [rotulos[r] for r in esc_m]
@@ -2714,6 +2866,21 @@ def ler_exame_com_ia(arquivo, imagem, usar_visao=True):
     avisos, dados, origem = [], None, ""
     eh_pdf = arquivo.type == "application/pdf"
 
+    if eh_pdf and usar_visao:
+        try:
+            conteudo = arquivo.getvalue()
+            if len(conteudo) > 15_000_000:
+                raise ValueError("PDF grande demais para leitura direta")
+            resp = _gemini_generate([montar_prompt_exame(None).replace("na IMAGEM anexa. Leia a imagem", "no PDF anexo. Leia todas as páginas"),
+                                     types.Part.from_bytes(data=conteudo, mime_type="application/pdf")],
+                                    types.GenerateContentConfig(response_mime_type="application/json"))
+            dados = _carregar_json(resp.text)
+            origem = "PDF lido diretamente pela IA"
+        except Exception as e:
+            avisos.append(f"A leitura direta do PDF falhou ({str(e)[:120]}); usei a extração de texto, "
+                          "que é menos precisa com tabelas.")
+            dados = None
+
     if not eh_pdf and usar_visao and imagem is not None:
         try:
             dados = _ler_exame_por_visao(imagem)
@@ -2808,7 +2975,7 @@ def analisar_historico_debug(df_banco, df_cache=None, especie="cao", limite_linh
         dict_bruto = _como_dict(bruto)
         validos, descartados, ignorados_reg = {}, [], []
         for k, v in dict_bruto.items():
-            val = extrair_valor_param(v)[0]
+            val = extrair_valor_param(v, k)[0]
             if val is None:
                 descartados.append(str(k))
                 continue
@@ -3047,25 +3214,35 @@ def mostrar_painel_debug(especie="cao"):
 # ==========================================
 # BARRA LATERAL (PERFIL)
 # ==========================================
+# Proteção opcional: crie APP_PASSWORD nos Secrets para exigir senha (sem ela, nada muda).
+_senha_app = str(st.secrets.get("APP_PASSWORD", ""))
+if _senha_app and not st.session_state.get("app_liberado"):
+    st.title("🐾 Relatório do Pet")
+    with st.form("form_acesso"):
+        _digitada = st.text_input("Senha de acesso", type="password")
+        if st.form_submit_button("Entrar", use_container_width=True):
+            if hmac.compare_digest(_digitada.encode("utf-8"), _senha_app.encode("utf-8")):
+                st.session_state.app_liberado = True
+                st.rerun()
+            else:
+                time.sleep(1.5)
+                st.error("Senha incorreta.")
+    st.stop()
+
 with st.sidebar:
     st.title("🐾 Perfil do Pet")
-    nome_perfil = st.text_input("Nome do Paciente", value="Mike", key="nome_perfil")
+    nome_perfil = st.text_input("Nome do Paciente", value="Mike", key="nome_perfil").strip() or "Mike"
 
     configurar_catalogo_parametros(carregar_catalogo_parametros(nome_perfil))
     perfil_dados = carregar_perfil(nome_perfil)
     raca_atual = perfil_dados.get("raca", "")
-    raca_input = st.text_input("🐕 Espécie / Raça", value=raca_atual, placeholder="Ex: Cão - Golden Retriever")
+    raca_input = st.text_input("🐕 Espécie / Raça", value=raca_atual, placeholder="Ex: Cão - Golden Retriever",
+                               key=f"raca_{nome_perfil}")
     st.markdown("---")
     foto_b64 = perfil_dados.get("foto_base64")
     data_nasc_str = perfil_dados.get("data_nascimento")
 
-    if data_nasc_str:
-        try:
-            data_nasc_val = datetime.datetime.strptime(data_nasc_str, "%Y-%m-%d").date()
-        except ValueError:
-            data_nasc_val = datetime.date.today()
-    else:
-        data_nasc_val = datetime.date.today()
+    data_nasc_val = parse_data(data_nasc_str)
 
     if foto_b64:
         st.markdown(
@@ -3077,13 +3254,15 @@ with st.sidebar:
     else:
         st.info("Nenhuma foto de perfil cadastrada. Envie uma abaixo!")
 
-    data_nasc_input = st.date_input("🎂 Data de Nascimento", value=data_nasc_val, format="DD/MM/YYYY", key="data_nasc_input")
+    data_nasc_input = st.date_input("🎂 Data de Nascimento", value=data_nasc_val, format="DD/MM/YYYY",
+                                    min_value=datetime.date(1990, 1, 1), max_value=_hoje_br(),
+                                    key=f"data_nasc_{nome_perfil}")
 
-    if data_nasc_input and data_nasc_input <= datetime.date.today():
+    if data_nasc_input and data_nasc_input <= _hoje_br():
         idade_formatada = calcular_idade(data_nasc_input)
         st.info(f"🎈 **Idade Atual:** {idade_formatada}")
 
-    nova_foto = st.file_uploader("Alterar foto de perfil", type=["jpg", "jpeg", "png"])
+    nova_foto = st.file_uploader("Alterar foto de perfil", type=["jpg", "jpeg", "png"], key=f"foto_{nome_perfil}")
 
     if st.button("💾 Salvar Perfil", use_container_width=True):
         img_b64 = foto_b64
@@ -3133,6 +3312,9 @@ with st.sidebar:
                         st.session_state.pop(k, None)
                     st.rerun()
 
+with st.sidebar:
+    st.caption(f"Versão {VERSAO_APP}")
+
 # ==========================================
 # CONTEÚDO PRINCIPAL
 # ==========================================
@@ -3150,6 +3332,35 @@ if not (tem_gemini or tem_groq):
 if st.session_state.get("admin_ok") and st.session_state.get("debug_aberto"):
     mostrar_painel_debug(detectar_especie(raca_input))
 
+def painel_hoje(paciente):
+    """O que precisa de atenção agora: doses do dia, lembretes próximos e exames fora da faixa."""
+    df = carregar_historico()
+    if df.empty or "paciente" not in df.columns:
+        return
+    df_p = df[df["paciente"].astype(str).str.strip() == paciente]
+    if df_p.empty:
+        return
+    hoje = _hoje_br()
+    doses = doses_do_dia(montar_tratamentos(df_p), hoje)
+    proximos = [x for x in lembretes_do_paciente(df_p, paciente) if 0 <= (x["data"] - hoje).days <= 7]
+    configurar_catalogo_parametros(carregar_catalogo_parametros(paciente))
+    df_ex = montar_df_exames(df_p, especie_do_paciente(paciente))
+    fora = []
+    if not df_ex.empty:
+        resumo = resumo_ultimos_exames(df_ex[df_ex["data"].dt.date <= hoje]) if (df_ex["data"].dt.date <= hoje).any() else None
+        if resumo is not None:
+            fora = list(resumo.loc[resumo["status"].isin(["abaixo", "acima"]), "Parâmetro"])
+    if not (doses or proximos or fora):
+        return
+    with st.container(border=True):
+        c1, c2, c3 = st.columns(3)
+        c1.markdown("**💊 Doses de hoje**  \n" + ("  \n".join(f"{m} — {n}×" for m, n in doses) or "Nenhuma"))
+        c2.markdown("**🔔 Próximos 7 dias**  \n" + ("  \n".join(
+            f"{x['data'].strftime('%d/%m')} {x['hora'].strftime('%H:%M')} · {x['item']}" for x in proximos[:5]) or "Nada agendado"))
+        c3.markdown("**🩺 Fora da faixa (último valor)**  \n" + (", ".join(fora[:8]) + (" …" if len(fora) > 8 else "")
+                                                               if fora else "Nenhum"))
+
+painel_hoje(nome_perfil)
 st.markdown("---")
 
 tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
@@ -3207,6 +3418,12 @@ with tab1:
                 except Exception as e:
                     st.error(f"Erro no processamento da IA: {e}")
 
+    if not st.session_state.dados_ia:
+        if st.button("✍️ Registrar manualmente (sem IA)", use_container_width=True, key="registro_manual"):
+            st.session_state.dados_ia = {"data": _hoje_br().isoformat(), "tipo_documento": "Exame", "medico": "",
+                                         "resumo": "", "parametros": {}, "itens": {}, "_origem": "preenchimento manual"}
+            st.rerun()
+
     if st.session_state.dados_ia:
         st.markdown("<br>", unsafe_allow_html=True)
         with st.container(border=True):
@@ -3225,7 +3442,7 @@ with tab1:
             if dados.get("_origem"):
                 st.caption(f"🔎 Leitura feita por: {dados['_origem']}")
 
-            df_conf = tabela_conferencia(dados.get("parametros", {}), detectar_especie(raca_input))
+            df_conf = tabela_conferencia(dados.get("parametros", {}), especie_do_paciente(nome_paciente))
             if not df_conf.empty:
                 st.markdown("**Valores lidos** — confira com a foto antes de guardar (para corrigir, edite o JSON abaixo):")
                 st.dataframe(df_conf, hide_index=True, use_container_width=True)
@@ -3255,7 +3472,13 @@ with tab1:
                         st.session_state.dados_ia = None
                         st.rerun()
 
-            data_padrao = parse_data(dados.get("data", "")) or datetime.date.today()
+            data_padrao = parse_data(dados.get("data", "")) or _hoje_br()
+            if not parse_data(dados.get("data", "")):
+                st.warning("Não consegui ler a data do documento: o campo abaixo está com a data de hoje. Confira.")
+            if st.button("✖️ Descartar e começar de novo", key="descartar_leitura"):
+                st.session_state.dados_ia = None
+                st.session_state.pop("pendente_salvar", None)
+                st.rerun()
 
             # Limpa os campos do formulário auxiliar no rerun seguinte à inclusão.
             if st.session_state.pop("_limpar_form_param_manual", False):
@@ -3404,7 +3627,8 @@ with tab1:
             with st.form("form_confirmacao"):
                 col_data, col_tipo = st.columns(2)
                 with col_data:
-                    data_final = st.date_input("🗓️ Data do Registo", value=data_padrao, format="DD/MM/YYYY")
+                    data_final = st.date_input("🗓️ Data do Registo", value=data_padrao, format="DD/MM/YYYY",
+                                               min_value=datetime.date(1990, 1, 1))
                 with col_tipo:
                     tipo_final = st.text_input("📄 Tipo de Documento", value=dados.get("tipo_documento", ""))
 
@@ -3476,9 +3700,12 @@ with tab1:
 
                         try:
                             itens_finais = normalizar_itens(json.loads(itens_txt))
-                        except Exception:
-                            itens_finais = normalizar_itens(dados.get("itens"))
-                            st.toast("JSON dos itens inválido: usei a leitura original da IA.", icon="⚠️")
+                        except Exception as e:
+                            st.error(f"Nada foi salvo: o JSON de tratamento/achados/retornos está inválido ({e}).")
+                            parametros_validos = False
+                            itens_finais = {}
+
+                    if parametros_validos:
 
                         payload = dict(paciente=nome_paciente, data=str(data_final), medico=medico_final,
                                        tipo_documento=tipo_final, resumo=resumo_final, parametros=parametros_finais,
@@ -3500,19 +3727,21 @@ with tab1:
 # ==========================================
 @st.dialog("✏️ Editar Registo do Histórico", width="large")
 def modal_editar_registro(row, idx):
-    data_padrao_edit = parse_data(row['data']) or datetime.date.today()
+    data_padrao_edit = parse_data(row['data']) or _hoje_br()
 
     with st.form(key=f"form_edit_modal_{row['id']}_{idx}"):
         col_m1, col_m2 = st.columns(2)
 
         with col_m1:
-            nova_data = st.date_input("🗓️ Data do Documento", value=data_padrao_edit, format="DD/MM/YYYY", key=f"md_{row['id']}_{idx}")
-            novo_tipo = st.text_input("📄 Tipo de Documento", value=str(row['tipo_documento']), key=f"mt_{row['id']}_{idx}")
+            nova_data = st.date_input("🗓️ Data do Documento", value=data_padrao_edit, format="DD/MM/YYYY",
+                                      min_value=datetime.date(1990, 1, 1), key=f"md_{row['id']}_{idx}")
+            novo_tipo = st.text_input("📄 Tipo de Documento", value=_s(row.get('tipo_documento')), key=f"mt_{row['id']}_{idx}")
+            novo_paciente = st.text_input("🐶 Paciente", value=_s(row.get('paciente')), key=f"mpac_{row['id']}_{idx}")
 
         with col_m2:
-            novo_medico = st.text_input("👨‍⚕️ Médico / Clínica", value=str(row['medico']), key=f"mm_{row['id']}_{idx}")
+            novo_medico = st.text_input("👨‍⚕️ Médico / Clínica", value=_s(row.get('medico')), key=f"mm_{row['id']}_{idx}")
 
-        novo_resumo = st.text_area("📝 Resumo / Detalhes", value=str(row['resumo']), height=120, key=f"mr_{row['id']}_{idx}")
+        novo_resumo = st.text_area("📝 Resumo / Detalhes", value=_s(row.get('resumo')), height=120, key=f"mr_{row['id']}_{idx}")
 
         params_atuais = row.get("parametros", {})
         if isinstance(params_atuais, str):
@@ -3539,32 +3768,26 @@ def modal_editar_registro(row, idx):
             btn_salvar_edit = st.form_submit_button("💾 Guardar Alterações", use_container_width=True, type="primary")
 
         if btn_salvar_edit:
+            erros = []
             try:
                 novos_params = json.loads(novos_params_txt)
-            except Exception:
-                novos_params = params_atuais
-
+            except Exception as e:
+                erros.append(f"Parâmetros: {e}")
+                novos_params = None
             novos_itens = None
             if novos_itens_txt is not None:
                 try:
                     novos_itens = normalizar_itens(json.loads(novos_itens_txt))
-                except Exception:
-                    novos_itens = itens_atuais
+                except Exception as e:
+                    erros.append(f"Tratamento/achados/retornos: {e}")
 
-            data_formatada_salvar = nova_data.isoformat()
-
-            sucesso = atualizar_registro(
-                id_registro=row['id'],
-                paciente=row['paciente'],
-                data=data_formatada_salvar,
-                medico=novo_medico,
-                tipo_documento=novo_tipo,
-                resumo=novo_resumo,
-                parametros=novos_params,
-                itens=novos_itens
-            )
-
-            if sucesso:
+            if erros:
+                st.error("Nada foi salvo. Corrija o JSON: " + " | ".join(erros))
+            elif not novo_paciente.strip():
+                st.error("Informe o nome do paciente.")
+            elif atualizar_registro(id_registro=row['id'], paciente=novo_paciente.strip(), data=nova_data.isoformat(),
+                                    medico=novo_medico, tipo_documento=novo_tipo, resumo=novo_resumo,
+                                    parametros=novos_params, itens=novos_itens):
                 st.toast("Registo atualizado com sucesso!", icon="✅")
                 st.rerun()
 
@@ -3580,7 +3803,8 @@ with tab2:
         else:
             col_filtro1, col_filtro2, col_filtro3 = st.columns([2, 2, 1.5])
             with col_filtro1:
-                paciente_sel = st.selectbox("🐶 Selecione o Pet/Paciente:", pacientes)
+                paciente_sel = st.selectbox("🐶 Selecione o Pet/Paciente:", pacientes,
+                                            index=pacientes.index(nome_perfil) if nome_perfil in pacientes else 0)
             with col_filtro2:
                 busca = st.text_input("🔍 Procurar:")
             with col_filtro3:
@@ -3589,7 +3813,9 @@ with tab2:
             ordem_asc = (ordem_ordem == "Cronológica (Mais antigo)")
 
             df['data_dt'] = converter_coluna_data(df['data'])
-            df_filtrado = df[df["paciente"].astype(str) == paciente_sel].sort_values(by="data_dt", ascending=ordem_asc)
+            configurar_catalogo_parametros(carregar_catalogo_parametros(paciente_sel))
+            especie_hist = especie_do_paciente(paciente_sel)
+            df_filtrado = df[df["paciente"].astype(str).str.strip() == paciente_sel].sort_values(by="data_dt", ascending=ordem_asc)
             df_filtrado = df_filtrado[~df_filtrado["tipo_documento"].astype(str).str.contains(TIPO_FAIXA, case=False, na=False)]
 
             if busca:
@@ -3606,7 +3832,7 @@ with tab2:
 
             df_csv = df_filtrado.drop(columns=['data_dt'], errors='ignore').copy()
             df_csv['data'] = df_csv['data'].map(formatar_data_br)
-            csv = df_csv.to_csv(index=False).encode('utf-8')
+            csv = df_csv.to_csv(index=False, sep=";").encode('utf-8-sig')
             json_backup = gerar_backup_json(df.drop(columns=['data_dt'], errors='ignore'))
 
             with col_met3:
@@ -3621,7 +3847,7 @@ with tab2:
                     st.download_button(
                         label="🛡️ Backup (JSON)",
                         data=json_backup,
-                        file_name=f"backup_completo_{datetime.date.today().strftime('%d_%m_%Y')}.json",
+                        file_name=f"backup_completo_{_hoje_br().strftime('%d_%m_%Y')}.json",
                         mime="application/json",
                         use_container_width=True
                     )
@@ -3663,7 +3889,9 @@ with tab2:
             if df_filtrado.empty:
                 st.warning("Nenhum registo encontrado com essa palavra.")
             else:
-                for idx, row in df_filtrado.iterrows():
+                chave_lim = f"hist_limite_{paciente_sel}_{ordem_ordem}_{busca}"
+                limite = st.session_state.get(chave_lim, 15)
+                for idx, row in df_filtrado.head(limite).iterrows():
                     data_formatada = formatar_data_br(row['data'])
 
                     with st.container(border=True):
@@ -3671,9 +3899,9 @@ with tab2:
 
                         with col_texto:
                             st.subheader(f"🗓️ {data_formatada} - {row['tipo_documento']}")
-                            st.markdown(f"**🏥 Clínica/Médico:** {row['medico']}")
-                            st.markdown(f"**📝 Detalhes:** {row['resumo']}")
-                            _vals = tabela_conferencia(row.get("parametros"), detectar_especie(raca_input))
+                            st.markdown(f"**🏥 Clínica/Médico:** {_s(row.get('medico')) or '—'}")
+                            st.markdown(f"**📝 Detalhes:** {_s(row.get('resumo')) or '—'}")
+                            _vals = tabela_conferencia(row.get("parametros"), especie_hist)
                             if not _vals.empty:
                                 _eh_exame = not re.search(r"nutri|medicament|lembrete|receita|consulta", str(row["tipo_documento"]), re.I)
                                 _cols = list(_vals.columns.drop("Alerta")) if _eh_exame else ["Parâmetro", "Resultado", "Unidade"]
@@ -3703,8 +3931,35 @@ with tab2:
 
                             st.checkbox("Confirmar", key=key_chk)
 
+                if len(df_filtrado) > limite:
+                    st.caption(f"Mostrando {limite} de {len(df_filtrado)} registos.")
+                    if st.button("⬇️ Mostrar mais", use_container_width=True, key="hist_mais"):
+                        st.session_state[chave_lim] = limite + 15
+                        st.rerun()
+
     else:
         st.info("O histórico está vazio. Adicione um novo registo!")
+
+    with st.expander("♻️ Restaurar um backup (JSON)"):
+        st.caption("Envie o arquivo gerado por **🛡️ Backup (JSON)**. Só entram os registros que ainda não existem; nada é apagado.")
+        arq_backup = st.file_uploader("Arquivo de backup", type=["json"], key="restaurar_arquivo")
+        if arq_backup:
+            try:
+                novos = registros_a_restaurar(arq_backup.getvalue().decode("utf-8-sig"), carregar_historico())
+            except Exception as e:
+                st.error(f"Não consegui ler o backup: {e}")
+            else:
+                if not novos:
+                    st.success("Todos os registros deste backup já estão no banco.")
+                else:
+                    st.write(f"**{len(novos)}** registro(s) serão adicionados.")
+                    st.dataframe(pd.DataFrame(novos)[["paciente", "data", "tipo_documento"]], hide_index=True, use_container_width=True)
+                    if st.button("♻️ Restaurar agora", type="primary", key="restaurar_confirmar"):
+                        ok, erros = restaurar_registros(novos)
+                        if erros:
+                            st.error(f"{ok} restaurado(s), {len(erros)} com erro: {erros[0]}")
+                        else:
+                            st.success(f"{ok} registro(s) restaurado(s).")
 
 # ==========================================
 # SEPARADOR 3: LEMBRETES
@@ -3719,7 +3974,7 @@ with tab3:
 
             col_d, col_h = st.columns(2)
             with col_d:
-                data_lembrete = st.date_input("🗓️ Data", value=datetime.date.today(), format="DD/MM/YYYY")
+                data_lembrete = st.date_input("🗓️ Data", value=_hoje_br(), format="DD/MM/YYYY")
             with col_h:
                 hora_lembrete = st.time_input("⏰ Horário", value=datetime.time(12, 0))
 
@@ -3728,27 +3983,42 @@ with tab3:
             salvar_lembrete = st.form_submit_button("Criar Lembrete 🔔", use_container_width=True)
 
         if salvar_lembrete:
-            if item:
-                salvar_registro(nome_perfil, str(data_lembrete), "Veterinário / Casa", f"Lembrete: {item}", notas, {})
-
-                titulo = urllib.parse.quote(f"🐶 Cuidar do {nome_perfil}: {item}")
-                detalhes = urllib.parse.quote(notas)
-
-                data_str = data_lembrete.strftime("%Y%m%d")
-                hora_str = hora_lembrete.strftime("%H%M%S")
-                inicio = f"{data_str}T{hora_str}"
-
-                link_gcal = f"https://www.google.com/calendar/render?action=TEMPLATE&text={titulo}&dates={inicio}/{inicio}&details={detalhes}"
-
-                st.toast("Lembrete salvo no histórico!", icon="✅")
-                st.info("Registo guardado! Clique no botão abaixo para ativar o alarme no seu telemóvel:")
-                st.markdown(f"""
-                <a href="{link_gcal}" target="_blank" style="background-color:#4285F4; color:white; padding:10px 20px; text-decoration:none; border-radius:8px; display:block; text-align:center; font-weight:bold; font-size:16px;">
-                📅 Adicionar Notificação ao Calendário
-                </a>
-                """, unsafe_allow_html=True)
+            if item.strip():
+                notas_hora = f"⏰ {hora_lembrete.strftime('%H:%M')}" + (f" · {notas}" if notas.strip() else "")
+                if salvar_registro(nome_perfil, str(data_lembrete), "Veterinário / Casa", f"Lembrete: {item.strip()}", notas_hora, {}):
+                    st.success("Lembrete salvo! Use os botões abaixo para ativar o alarme no telemóvel.")
             else:
                 st.warning("Por favor, preencha o nome do medicamento ou coleira.")
+
+    todos_lemb = lembretes_do_paciente(carregar_historico(), nome_perfil)
+    proximos = [x for x in todos_lemb if x["data"] >= _hoje_br()]
+    passados = [x for x in todos_lemb if x["data"] < _hoje_br()]
+    st.markdown(f"#### 📅 Próximos lembretes ({len(proximos)})")
+    if not proximos:
+        st.info("Nenhum lembrete futuro.")
+    for x in proximos:
+        inicio = datetime.datetime.combine(x["data"], x["hora"])
+        titulo = f"🐶 Cuidar do {nome_perfil}: {x['item']}"
+        with st.container(border=True):
+            c_t, c_g, c_i, c_d = st.columns([3, 1.3, 1.3, 1.1])
+            dias = (x["data"] - _hoje_br()).days
+            quando = "hoje" if dias == 0 else "amanhã" if dias == 1 else f"em {dias} dias"
+            c_t.markdown(f"**{x['item']}**  \n{x['data'].strftime(FORMATO_DATA_BR)} às {x['hora'].strftime('%H:%M')} · {quando}"
+                         + (f"  \n{x['notas']}" if x["notas"] else ""))
+            c_g.link_button("Google Agenda", link_google_agenda(titulo, inicio, x["notas"]), use_container_width=True)
+            c_i.download_button("iPhone / outros", data=gerar_ics(titulo, inicio, x["notas"]), file_name=f"lembrete_{x['id']}.ics",
+                                mime="text/calendar", key=f"ics_{x['id']}", use_container_width=True)
+            if c_d.button("🗑️ Apagar", key=f"del_lemb_{x['id']}", use_container_width=True):
+                st.session_state["apagar_lembrete"] = x["id"]
+            if st.session_state.get("apagar_lembrete") == x["id"]:
+                if st.button("Confirmar exclusão", key=f"conf_lemb_{x['id']}", type="primary"):
+                    if excluir_registro(x["id"]):
+                        st.session_state.pop("apagar_lembrete", None)
+                        st.rerun()
+    if passados:
+        with st.expander(f"🕓 Lembretes passados ({len(passados)})"):
+            st.dataframe(pd.DataFrame([{"Data": x["data"].strftime(FORMATO_DATA_BR), "Lembrete": x["item"], "Observações": x["notas"]}
+                                       for x in reversed(passados)]), hide_index=True, use_container_width=True)
 
 # ==========================================
 # SEPARADOR 4: DASHBOARD DE EXAMES (análise local, sem IA)
@@ -3768,7 +4038,7 @@ with tab4:
         paciente_dash_sel = st.selectbox("🐶 Selecione o Paciente:", pacientes_dash, index=idx_dash, key="dash_paciente")
         configurar_catalogo_parametros(carregar_catalogo_parametros(paciente_dash_sel))
 
-        especie_dash = detectar_especie(raca_input)
+        especie_dash = especie_do_paciente(paciente_dash_sel)
         nome_especie = "gatos" if especie_dash == "gato" else "cães"
         df_ex = montar_df_exames(
             df_dash_raw[df_dash_raw["paciente"].astype(str).str.strip() == paciente_dash_sel], especie_dash
@@ -4298,7 +4568,7 @@ with tab8:
             idx_lit = pacientes_lit.index(nome_perfil) if nome_perfil in pacientes_lit else 0
             paciente_lit = st.selectbox("🐾 Paciente", pacientes_lit, index=idx_lit, key="lit_paciente")
             configurar_catalogo_parametros(carregar_catalogo_parametros(paciente_lit))
-            especie_lit = detectar_especie(raca_input)
+            especie_lit = especie_do_paciente(paciente_lit)
             df_p_lit = df_lit_raw[df_lit_raw["paciente"].astype(str).str.strip() == paciente_lit].copy()
             df_ex_lit = montar_df_exames(df_p_lit, especie_lit)
 
@@ -4493,7 +4763,7 @@ with tab5:
         with st.form("form_consulta"):
             col_c1, col_c2 = st.columns(2)
             with col_c1:
-                data_consulta = st.date_input("🗓️ Data da Consulta", value=datetime.date.today(), format="DD/MM/YYYY")
+                data_consulta = st.date_input("🗓️ Data da Consulta", value=_hoje_br(), format="DD/MM/YYYY")
             with col_c2:
                 medico_consulta = st.text_input("👨‍⚕️ Veterinário / Clínica", value="Dr. Veterinário")
 
@@ -4515,7 +4785,7 @@ with tab5:
 
     if not df_todas.empty:
         df_consultas = df_todas[
-            (df_todas["paciente"] == nome_perfil) &
+            (df_todas["paciente"].astype(str).str.strip() == nome_perfil) &
             (df_todas["tipo_documento"].str.contains("Consulta", case=False, na=False))
         ].sort_values(by="_data_dt", ascending=False)
 
@@ -4527,36 +4797,33 @@ with tab5:
                 with st.expander(f"🗓️ {data_formatada} — {row['medico']}"):
                     st.markdown(f"**Relato:** {row['resumo']}")
 
+        df_pet_completo = df_todas[
+            (df_todas["paciente"].astype(str).str.strip() == nome_perfil)
+            & ~df_todas["tipo_documento"].astype(str).str.contains(TIPO_FAIXA, case=False, na=False)
+        ].sort_values(by="_data_dt", ascending=True)
+
+        if not df_pet_completo.empty:
+            chave_resumo = f"resumo_consultas_{nome_perfil}"
             st.markdown("<br>", unsafe_allow_html=True)
             st.markdown("### 🤖 Gerar Relatório Completo (IA)")
-            st.write("A IA vai ler **Consultas**, **Exames Numéricos** e a aba de **Medicamentos** para criar o panorama geral.")
+            st.write("A IA vai ler **Consultas**, **Exames Numéricos** e **Medicamentos** para criar o panorama geral.")
 
             if st.button("✨ Gerar/Atualizar Resumo do Histórico", type="primary", use_container_width=True):
                 if tem_gemini or tem_groq:
                     with st.spinner("A analisar o perfil, exames, medicações e histórico com a IA..."):
                         try:
-                            df_pet_completo = df_todas[df_todas["paciente"] == nome_perfil].sort_values(by="_data_dt", ascending=True)
-
-                            texto_historico = ""
+                            blocos = []
                             for _, r in df_pet_completo.iterrows():
-                                dt_fmt = formatar_data_br(r['data'])
+                                bloco = (f"- Data: {formatar_data_br(r['data'])} | Tipo: {r['tipo_documento']} | Vet/Clínica: {r['medico']}\n"
+                                         f"  Detalhes/Doses: {r['resumo']}\n")
+                                params = resumir_parametros(r.get("parametros"))
+                                if params:
+                                    bloco += f"  Parâmetros do Exame: {params}\n"
+                                blocos.append(bloco)
+                            texto_historico = "\n".join(blocos)[-60000:]       # mantém o mais recente
 
-                                texto_historico += f"- Data: {dt_fmt} | Tipo: {r['tipo_documento']} | Vet/Clínica: {r['medico']}\n"
-                                texto_historico += f"  Detalhes/Doses: {r['resumo']}\n"
-
-                                params = r.get("parametros")
-                                if isinstance(params, str):
-                                    try:
-                                        params = json.loads(params)
-                                    except Exception:
-                                        params = {}
-
-                                if isinstance(params, dict) and len(params) > 0:
-                                    texto_historico += f"  Parâmetros do Exame: {resumir_parametros(params)}\n"
-                                texto_historico += "\n"
-
-                            idade_pet = calcular_idade(data_nasc_input) if 'data_nasc_input' in locals() and data_nasc_input else "idade desconhecida"
-                            raca_pet = raca_input if 'raca_input' in locals() and raca_input else "espécie desconhecida"
+                            idade_pet = calcular_idade(data_nasc_input) or "idade desconhecida"
+                            raca_pet = raca_input or "espécie desconhecida"
 
                             prompt_resumo = f"""
                             Você é um médico veterinário experiente. Analise o seguinte histórico médico do paciente e crie um relatório clínico geral, claro e estruturado.
@@ -4572,19 +4839,48 @@ with tab5:
                             Com base nestes dados, crie um resumo do estado de saúde geral do paciente.
                             Avalie a evolução dos exames tendo em conta os parâmetros ideais esperados para a raça ({raca_pet}) e a idade ({idade_pet}).
                             Destaque os principais pontos de atenção, alertas para parâmetros anormais e sugira recomendações gerais de acompanhamento.
+                            Não invente dados que não estejam no histórico e deixe claro que o relatório não substitui o veterinário.
                             Formate a resposta de forma bonita e profissional usando Markdown.
                             """
 
-                            st.session_state.resumo_consultas = executar_ia_com_fallback(prompt_resumo, json_mode=False)
+                            st.session_state[chave_resumo] = executar_ia_com_fallback(prompt_resumo, json_mode=False)
                             st.toast("Relatório completo gerado!", icon="🩺")
                         except Exception as e:
                             st.error(f"Erro ao gerar resumo: {e}")
                 else:
                     st.error("Nenhuma chave de IA configurada nos Secrets.")
 
-            if st.session_state.get("resumo_consultas"):
-                st.markdown("<br>", unsafe_allow_html=True)
-                st.info(st.session_state.resumo_consultas)
+            if st.session_state.get(chave_resumo):
+                st.info(st.session_state[chave_resumo])
+
+            st.markdown("### 📄 Relatório para levar ao veterinário")
+            datas_validas = df_pet_completo["_data_dt"].dropna()
+            if not datas_validas.empty:
+                c_ini, c_fim = st.columns(2)
+                rel_ini = c_ini.date_input("De", value=datas_validas.min().date(), format="DD/MM/YYYY",
+                                           min_value=datetime.date(1990, 1, 1), key=f"rel_ini_{nome_perfil}")
+                rel_fim = c_fim.date_input("Até", value=max(datas_validas.max().date(), _hoje_br()), format="DD/MM/YYYY",
+                                           min_value=datetime.date(1990, 1, 1), key=f"rel_fim_{nome_perfil}")
+                usar_ia = st.checkbox("Incluir a síntese da IA", value=True, key=f"rel_ia_{nome_perfil}",
+                                      disabled=not st.session_state.get(chave_resumo))
+                periodo = df_pet_completo[(df_pet_completo["_data_dt"] >= pd.Timestamp(rel_ini))
+                                          & (df_pet_completo["_data_dt"] <= pd.Timestamp(rel_fim))]
+                texto_rel = construir_texto_relatorio(nome_perfil, rel_ini, rel_fim, usar_ia, True,
+                                                      st.session_state.get(chave_resumo), periodo)
+                nome_arq = re.sub(r"\W+", "_", f"relatorio_{nome_perfil}")
+                c_pdf, c_txt = st.columns(2)
+                if FPDF_DISPONIVEL:
+                    try:
+                        c_pdf.download_button("📄 Baixar PDF", data=gerar_pdf_bytes(texto_rel), file_name=f"{nome_arq}.pdf",
+                                              mime="application/pdf", use_container_width=True, type="primary")
+                    except Exception as e:
+                        c_pdf.error(f"Não consegui montar o PDF: {e}")
+                else:
+                    c_pdf.caption("Para gerar PDF, inclua `fpdf2` no requirements.txt.")
+                c_txt.download_button("📝 Baixar texto", data=texto_rel.encode("utf-8"), file_name=f"{nome_arq}.txt",
+                                      mime="text/plain", use_container_width=True)
+    else:
+        st.info("O histórico está vazio.")
 
 # ==========================================
 # SEPARADOR 6: MEDICAMENTOS
@@ -4606,7 +4902,7 @@ with tab6:
 
             col_d1, col_d2 = st.columns(2)
             with col_d1:
-                data_inicio = st.date_input("🗓️ Data de Início / Aplicação", value=datetime.date.today(), format="DD/MM/YYYY")
+                data_inicio = st.date_input("🗓️ Data de Início / Aplicação", value=_hoje_br(), format="DD/MM/YYYY")
             with col_d2:
                 duracao = st.text_input("⏳ Duração do Tratamento:", placeholder="Ex: 7 dias, Contínuo, Anual")
 
@@ -4618,7 +4914,7 @@ with tab6:
                 if nome_remedio.strip():
                     resumo_formatado = f"Remédio: {nome_remedio} | Dose: {dosagem} | Uso: {tipo_uso} | Duração: {duracao} | Obs: {obs_med}"
                     itens_manual = {"medicamentos": [{
-                        "nome": nome_remedio.strip(), "dose": dosagem, "uso": tipo_uso, "inicio": str(data_inicio),
+                        "nome": nome_remedio.strip(), "dose": dosagem, "uso": "Uso Contínuo" if "continu" in _chave(duracao) else tipo_uso, "inicio": str(data_inicio),
                         "observacao": obs_med,
                         "fases": [{"frequencia": dosagem, "intervalo_horas": parse_intervalo_horas(dosagem),
                                    "duracao_dias": parse_duracao_dias(duracao)}]}]}
@@ -4710,7 +5006,8 @@ with tab6:
                                   f"{situacao} · receita de {ret['doc'].strftime('%d/%m/%Y')}")
                     titulo_lemb = f"Lembrete: {ret['descricao']}"
                     ja_existe = (not df_trat_raw.empty and ((df_trat_raw["tipo_documento"].astype(str) == titulo_lemb) &
-                                 (df_trat_raw["data"].map(parse_data) == ret["ini"])).any())
+                                 (df_trat_raw["resumo"].astype(str).str.contains(
+                                     f"Prazo da receita de {ret['doc'].strftime('%d/%m/%Y')}", regex=False))).any())
                     if ja_existe:
                         c_r2.caption("✅ lembrete criado")
                     elif ret["fim"] >= hoje and c_r2.button("🔔 Criar lembrete", key=f"lemb_ret_{ret['id']}_{ret['i']}",
@@ -4728,7 +5025,7 @@ with tab6:
         df_meds["_data_dt"] = converter_coluna_data(df_meds["data"])
     if not df_meds.empty:
         df_meds_filtrado = df_meds[
-            (df_meds["paciente"] == nome_perfil) &
+            (df_meds["paciente"].astype(str).str.strip() == nome_perfil) &
             (df_meds["tipo_documento"].str.contains("Medicamento", case=False, na=False))
         ].sort_values(by="_data_dt", ascending=False)
 
@@ -5050,7 +5347,7 @@ with tab7:
                 calcio = c7.number_input("Cálcio (%)", min_value=0.0, value=_num_dieta(dados_d.get("calcio_percentual")), step=0.01)
                 indicacao = st.text_input("🎯 Indicação", value=str(dados_d.get("indicacao", "") or ""))
                 ingredientes = st.text_input("🥣 Ingredientes principais", value=str(dados_d.get("ingredientes_principais", "") or ""))
-                data_dieta = st.date_input("🗓️ Início desta dieta", value=datetime.date.today(), format="DD/MM/YYYY")
+                data_dieta = st.date_input("🗓️ Início desta dieta", value=_hoje_br(), format="DD/MM/YYYY")
                 salvar_dieta = st.form_submit_button("💾 Guardar no Histórico Alimentar", use_container_width=True, type="primary")
 
             if salvar_dieta:
