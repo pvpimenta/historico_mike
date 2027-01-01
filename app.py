@@ -2114,6 +2114,45 @@ def detectar_duplicidades_parametros(params):
             vistos[chave] = str(nome)
     return duplicados
 
+def calcular_pam_hemodinamica(pas, pad):
+    """Calcula a PAM fisiológica em mmHg: (PAS + 2 * PAD) / 3."""
+    s = para_numero(pas)
+    d = para_numero(pad)
+    if s is None or d is None or s <= 0 or d <= 0:
+        return None
+    return round((float(s) + 2.0 * float(d)) / 3.0, 1)
+
+
+def calcular_media_afericoes(valores, descartar_primeira=False):
+    """Calcula a média aritmética de múltiplas aferições de pressão.
+    Se descartar_primeira=True e houver 3+ aferições, ignora a 1ª leitura (protocolo ACVIM).
+    """
+    nums = [float(v) for v in valores if para_numero(v) is not None]
+    if not nums:
+        return None
+    if descartar_primeira and len(nums) >= 3:
+        nums = nums[1:]
+    return round(sum(nums) / len(nums), 1)
+
+
+def aplicar_calculos_pressao_parametros(params_norm):
+    """Recalcula em Python a Pressão Arterial Média dentro de um dicionário já normalizado."""
+    if not isinstance(params_norm, dict):
+        return params_norm
+
+    pas = params_norm.get("Pressão Arterial Sistólica")
+    pad = params_norm.get("Pressão Arterial Diastólica")
+    if isinstance(pas, dict) and isinstance(pad, dict):
+        pam = calcular_pam_hemodinamica(pas.get("valor"), pad.get("valor"))
+        if pam is not None:
+            ref_atual = params_norm.get("Pressão Arterial Média") or {}
+            params_norm["Pressão Arterial Média"] = {
+                "valor": pam,
+                "unidade": "mmHg",
+                "ref_min": ref_atual.get("ref_min"),
+                "ref_max": ref_atual.get("ref_max"),
+            }
+    return params_norm
 
 def normalizar_parametros(params):
     """Padroniza nomes, números, unidades e referências para uma única unidade canônica."""
