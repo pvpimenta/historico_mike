@@ -873,72 +873,780 @@ def _como_dict(params):
         params = convertido
     return params if isinstance(params, dict) else {}
 
-# Nome padronizado -> apelidos que aparecem nos laudos
-_APELIDOS = {
-    "Hemácias": ["hemacias", "eritrocitos", "rbc", "hemacias totais", "contagem de hemacias"],
-    "Hemoglobina": ["hemoglobina", "hgb", "hb"],
-    "Hematócrito": ["hematocrito", "ht", "hct", "volume globular", "vg", "pcv"],
-    "VCM": ["vcm", "mcv", "volume corpuscular medio"],
-    "HCM": ["hcm", "mch", "hemoglobina corpuscular media"],
-    "CHCM": ["chcm", "mchc", "concentracao de hemoglobina corpuscular media"],
-    "Leucócitos": ["leucocitos", "leucocitos totais", "wbc", "global de leucocitos"],
-    "Plaquetas": ["plaquetas", "plt", "contagem de plaquetas"],
-    "Ureia": ["ureia"],
-    "Creatinina": ["creatinina"],
-    "ALT (TGP)": ["alt", "tgp", "alanina aminotransferase", "alt tgp", "tgp alt"],
-    "Fosfatase Alcalina": ["fosfatase alcalina", "fa", "alp", "fal"],
-    "Glicose": ["glicose", "glicemia", "glucose"],
-    "Proteínas Totais": ["proteinas totais", "proteina total"],
-    "Albumina": ["albumina"],
-    "Fósforo": ["fosforo", "fosforo inorganico"],
-    "Cálcio": ["calcio", "calcio total"],
-    "Colesterol": ["colesterol", "colesterol total"],
-    "Sódio": ["sodio"],
-    "Potássio": ["potassio"],
-    "SDMA": ["sdma"],
-    "Bilirrubina Total": ["bilirrubina total"],
-    # --- acompanhamento (receitas, consultas, aferições) ---
-    "Peso": ["peso", "peso corporal", "peso vivo", "weight", "peso kg"],
-    "Pressão Arterial Sistólica": ["pressao arterial sistolica", "pressao sistolica", "pas", "sistolica"],
-    "Pressão Arterial Diastólica": ["pressao arterial diastolica", "pressao diastolica", "pad", "diastolica"],
-    "Pressão Arterial Média": ["pressao media", "pressao arterial media", "pam"],
-    "Pressão Arterial Máxima": ["pressao maxima", "pressao arterial maxima"],
-    "Pressão Arterial Mínima": ["pressao minima", "pressao arterial minima"],
-    "Temperatura": ["temperatura", "temperatura retal", "temp"],
-    "Frequência Cardíaca": ["frequencia cardiaca", "fc"],
-    "Frequência Respiratória": ["frequencia respiratoria", "fr"],
-    # --- hemograma / bioquímica (variações sem acento etc.) ---
-    "Neutrófilos": ["neutrofilos", "neutrofilos totais"],
-    "Segmentados": ["segmentados", "neutrofilos segmentados"],
-    "Bastonetes": ["bastonetes", "neutrofilos bastonetes"],
-    "Linfócitos": ["linfocitos", "linfocitos totais"],
-    "Monócitos": ["monocitos"],
-    "Eosinófilos": ["eosinofilos"],
-    "Basófilos": ["basofilos"],
-    "Globulina": ["globulina", "globulinas"],
-    "Relação Albumina/Globulina": ["relacao albumina/globulina", "relacao a/g", "relacao albumina globulina", "a/g"],
-    "Cálcio Iônico": ["calcio ionico", "calcio ionizado"],
-    # --- urina ---
-    "pH Urinário": ["ph", "ph urinario", "ph urina"],
-    "Densidade Urinária": ["densidade", "densidade urinaria"],
-    "Volume Urinário (mL)": ["volume", "volume ml", "volume urinario", "volume urinario ml"],
-    "Proteína Urinária": ["proteina urinaria", "proteinas urinarias", "proteina urinaria mg dl",
-                          "proteinas urinarias mg dl", "proteina urinaria g dl", "proteinas urinarias g dl"],
-    "Creatinina Urinária": ["creatinina urinaria", "creatinina urinaria mg dl", "creatinina urinaria g dl"],
-    "Relação Proteína/Creatinina Urinária": ["relacao proteina/creatinina", "relacao proteina creatinina",
-                                             "relacao proteina/creatinina urinaria", "upc", "rpc"],
-    "Hemácias na Urina (por mL)": ["hemacias por ml", "hemacias urinarias"],
-    "Cilindros Hialinos (por campo)": ["cilindros hialinos por cpa", "cilindros hialinos"],
-    "Células Caudadas (por campo)": ["celulas caudadas por cga", "celulas caudadas"],
-    "Células de Transição (por campo)": ["celulas transicionais por cga", "celulas transicionais"],
+
+
+# ==============================================================================
+# CATÁLOGO CLÍNICO MESTRE (FONTE ÚNICA DE VERDADE)
+# ==============================================================================
+# Cada parâmetro define: grupo, unidade canônica, faixas genéricas (cão/gato),
+# apelidos aceitos, regra de conversão ("regra_unid") e termo de literatura.
+# A partir deste catálogo são gerados automaticamente REFERENCIAS_PADRAO,
+# _APELIDOS, _UNIDADE_PADRAO, _GRUPO_HEMOGRAMA, _GRUPO_BIOQUIMICA e
+# _TERMOS_LITERATURA_VET (eliminando divergências entre módulos).
+
+CATALOGO_CLINICO_PADRAO = {
+    # ==================== ACOMPANHAMENTO / SINAIS VITAIS ====================
+    "Peso": {
+        "grupo": "Acompanhamento",
+        "unidade": "kg",
+        "regra_unid": "peso",
+        "apelidos": [
+            "peso", "peso corporal", "peso vivo", "weight", "peso kg",
+            "peso g", "massa corporal",
+        ],
+        "literatura": "body weight loss weight gain body condition",
+    },
+    "Pressão Arterial Sistólica": {
+        "grupo": "Acompanhamento",
+        "unidade": "mmHg",
+        "cao": (90.0, 140.0),
+        "gato": (90.0, 140.0),
+        "regra_unid": "pressao",
+        "apelidos": [
+            "pressao arterial sistolica", "pressao sistolica", "pas", "sistolica",
+            "pa sistolica", "sbp", "systolic blood pressure", "pressao arterial",
+            "pressao arterial doppler", "pa doppler",
+        ],
+        "literatura": "systemic arterial hypertension systolic blood pressure",
+    },
+    "Pressão Arterial Diastólica": {
+        "grupo": "Acompanhamento",
+        "unidade": "mmHg",
+        "cao": (60.0, 90.0),
+        "gato": (60.0, 90.0),
+        "regra_unid": "pressao",
+        "apelidos": [
+            "pressao arterial diastolica", "pressao diastolica", "pad", "diastolica",
+            "pa diastolica", "dbp", "diastolic blood pressure",
+        ],
+        "literatura": "diastolic blood pressure hypertension veterinary",
+    },
+    "Pressão Arterial Média": {
+        "grupo": "Acompanhamento",
+        "unidade": "mmHg",
+        "cao": (70.0, 110.0),
+        "gato": (70.0, 110.0),
+        "regra_unid": "pressao",
+        "apelidos": [
+            "pressao arterial media", "pressao media", "pam", "pa media",
+            "map", "mean arterial pressure",
+        ],
+        "literatura": "systemic arterial hypertension mean arterial pressure",
+    },
+    "Pressão Arterial Máxima": {
+        "grupo": "Acompanhamento",
+        "unidade": "mmHg",
+        "cao": (90.0, 140.0),
+        "gato": (90.0, 140.0),
+        "regra_unid": "pressao",
+        "apelidos": [
+            "pressao arterial maxima", "pressao maxima", "pa maxima",
+            "sistolica maxima", "pas maxima",
+        ],
+        "literatura": "systemic arterial hypertension systolic blood pressure",
+    },
+    "Pressão Arterial Mínima": {
+        "grupo": "Acompanhamento",
+        "unidade": "mmHg",
+        "cao": (90.0, 140.0),
+        "gato": (90.0, 140.0),
+        "regra_unid": "pressao",
+        "apelidos": [
+            "pressao arterial minima", "pressao minima", "pa minima",
+            "sistolica minima", "pas minima",
+        ],
+        "literatura": "blood pressure veterinary hypertension hypotension",
+    },
+    "Temperatura": {
+        "grupo": "Acompanhamento",
+        "unidade": "°C",
+        "cao": (37.5, 39.2),
+        "gato": (38.0, 39.2),
+        "regra_unid": "temperatura",
+        "apelidos": ["temperatura", "temperatura retal", "temperatura corporal", "temp"],
+        "literatura": "fever hypothermia body temperature",
+    },
+    "Frequência Cardíaca": {
+        "grupo": "Acompanhamento",
+        "unidade": "bpm",
+        "cao": (60.0, 140.0),
+        "gato": (140.0, 220.0),
+        "regra_unid": "fc",
+        "apelidos": ["frequencia cardiaca", "fc", "batimentos cardiacos", "pulso", "heart rate"],
+        "literatura": "tachycardia bradycardia heart rate",
+    },
+    "Frequência Respiratória": {
+        "grupo": "Acompanhamento",
+        "unidade": "mpm",
+        "cao": (10.0, 35.0),
+        "gato": (10.0, 30.0),
+        "regra_unid": "fr",
+        "apelidos": [
+            "frequencia respiratoria", "fr", "frr",
+            "frequencia respiratoria em repouso", "respiratory rate",
+        ],
+        "literatura": "tachypnea respiratory rate",
+    },
+
+    # ==================== HEMOGRAMA ====================
+    "Hemácias": {
+        "grupo": "Hemograma",
+        "unidade": "milhões/µL",
+        "cao": (5.5, 8.5),
+        "gato": (5.0, 10.0),
+        "regra_unid": "hemacias",
+        "apelidos": [
+            "hemacias", "eritrocitos", "rbc", "hemacias totais",
+            "contagem de hemacias", "globulos vermelhos",
+        ],
+        "literatura": "erythrocyte count anemia erythrocytosis",
+    },
+    "Hemoglobina": {
+        "grupo": "Hemograma",
+        "unidade": "g/dL",
+        "cao": (12.0, 18.0),
+        "gato": (8.0, 15.0),
+        "regra_unid": "hemoglobina",
+        "apelidos": ["hemoglobina", "hgb", "hb"],
+        "literatura": "hemoglobin anemia erythrocytosis",
+    },
+    "Hematócrito": {
+        "grupo": "Hemograma",
+        "unidade": "%",
+        "cao": (37.0, 55.0),
+        "gato": (24.0, 45.0),
+        "regra_unid": "hematocrito",
+        "apelidos": ["hematocrito", "ht", "hct", "volume globular", "vg", "pcv"],
+        "literatura": "hematocrit anemia erythrocytosis",
+    },
+    "VCM": {
+        "grupo": "Hemograma",
+        "unidade": "fL",
+        "cao": (60.0, 77.0),
+        "gato": (39.0, 55.0),
+        "regra_unid": "fl",
+        "apelidos": ["vcm", "mcv", "volume corpuscular medio"],
+        "literatura": "mean corpuscular volume microcytosis macrocytosis",
+    },
+    "HCM": {
+        "grupo": "Hemograma",
+        "unidade": "pg",
+        "cao": (19.5, 24.5),
+        "gato": (13.0, 17.0),
+        "regra_unid": "pg",
+        "apelidos": ["hcm", "mch", "hemoglobina corpuscular media"],
+        "literatura": "mean corpuscular hemoglobin",
+    },
+    "CHCM": {
+        "grupo": "Hemograma",
+        "unidade": "g/dL",
+        "cao": (32.0, 36.0),
+        "gato": (30.0, 36.0),
+        "regra_unid": "chcm",
+        "apelidos": ["chcm", "mchc", "concentracao de hemoglobina corpuscular media"],
+        "literatura": "mean corpuscular hemoglobin concentration hypochromia",
+    },
+    "RDW": {
+        "grupo": "Hemograma",
+        "unidade": "%",
+        "cao": (12.0, 15.0),
+        "gato": (14.0, 18.0),
+        "regra_unid": "percentual",
+        "apelidos": ["rdw", "rdw cv", "indice de anisocitose"],
+        "literatura": "red cell distribution width RDW anisocytosis",
+    },
+    "Reticulócitos (%)": {
+        "grupo": "Hemograma",
+        "unidade": "%",
+        "cao": (0.0, 1.5),
+        "gato": (0.0, 0.5),
+        "regra_unid": "percentual",
+        "apelidos": ["reticulocitos (%)", "reticulocitos relativo", "reticulocitos %"],
+        "literatura": "reticulocyte count regenerative anemia",
+    },
+    "Reticulócitos (absoluto)": {
+        "grupo": "Hemograma",
+        "unidade": "/µL",
+        "cao": (0.0, 60000.0),
+        "gato": (0.0, 50000.0),
+        "milhar": True,
+        "regra_unid": "contagem_celulas",
+        "apelidos": ["reticulocitos", "reticulocitos (absoluto)", "reticulocitos absoluto"],
+        "literatura": "reticulocyte count regenerative anemia",
+    },
+    "Leucócitos": {
+        "grupo": "Hemograma",
+        "unidade": "/µL",
+        "cao": (6000.0, 17000.0),
+        "gato": (5500.0, 19500.0),
+        "milhar": True,
+        "regra_unid": "contagem_celulas",
+        "apelidos": [
+            "leucocitos", "leucocitos totais", "wbc", "global de leucocitos",
+            "globulos brancos", "contagem de leucocitos",
+        ],
+        "literatura": "leukocytosis leukopenia leukogram",
+    },
+    "Plaquetas": {
+        "grupo": "Hemograma",
+        "unidade": "/µL",
+        "cao": (200000.0, 500000.0),
+        "gato": (300000.0, 800000.0),
+        "milhar": True,
+        "regra_unid": "contagem_celulas",
+        "apelidos": ["plaquetas", "plt", "contagem de plaquetas", "trombocitos"],
+        "literatura": "thrombocytopenia thrombocytosis platelet count",
+    },
+    # --- Diferencial leucocitário: (absoluto) e (%) sempre padronizados e separados ---
+    "Neutrófilos (absoluto)": {
+        "grupo": "Hemograma",
+        "unidade": "/µL",
+        "cao": (3000.0, 11500.0),
+        "gato": (2500.0, 12500.0),
+        "milhar": True,
+        "regra_unid": "contagem_diferencial",
+        "apelidos": ["neutrofilos", "neutrofilos totais", "neutrofilos (absoluto)", "neutrofilos absoluto"],
+        "literatura": "neutrophilia neutropenia leukogram",
+    },
+    "Neutrófilos (%)": {
+        "grupo": "Hemograma",
+        "unidade": "%",
+        "cao": (60.0, 77.0),
+        "gato": (35.0, 75.0),
+        "regra_unid": "percentual",
+        "apelidos": ["neutrofilos (%)", "neutrofilos %", "neutrofilos relativo", "neutrofilos totais (%)"],
+        "literatura": "neutrophilia neutropenia leukogram",
+    },
+    "Neutrófilos Segmentados (absoluto)": {
+        "grupo": "Hemograma",
+        "unidade": "/µL",
+        "cao": (3000.0, 11500.0),
+        "gato": (2500.0, 12500.0),
+        "milhar": True,
+        "regra_unid": "contagem_diferencial",
+        "apelidos": [
+            "segmentados", "neutrofilos segmentados", "segmentados (absoluto)",
+            "segmentados absoluto", "neutrofilos segmentados (absoluto)",
+            "neutrofilos segmentados absoluto",
+        ],
+        "literatura": "neutrophilia neutropenia leukogram",
+    },
+    "Neutrófilos Segmentados (%)": {
+        "grupo": "Hemograma",
+        "unidade": "%",
+        "cao": (60.0, 77.0),
+        "gato": (35.0, 75.0),
+        "regra_unid": "percentual",
+        "apelidos": [
+            "segmentados (%)", "segmentados %", "segmentados relativo",
+            "neutrofilos segmentados (%)", "neutrofilos segmentados %",
+            "neutrofilos segmentados relativo",
+        ],
+        "literatura": "neutrophilia neutropenia leukogram",
+    },
+    "Neutrófilos Bastonetes (absoluto)": {
+        "grupo": "Hemograma",
+        "unidade": "/µL",
+        "cao": (0.0, 300.0),
+        "gato": (0.0, 300.0),
+        "milhar": True,
+        "regra_unid": "contagem_diferencial",
+        "apelidos": [
+            "bastonetes", "neutrofilos bastonetes", "bastonetes (absoluto)",
+            "bastonetes absoluto", "neutrofilos bastonetes (absoluto)",
+            "neutrofilos bastonetes absoluto",
+        ],
+        "literatura": "band neutrophils left shift",
+    },
+    "Neutrófilos Bastonetes (%)": {
+        "grupo": "Hemograma",
+        "unidade": "%",
+        "cao": (0.0, 3.0),
+        "gato": (0.0, 3.0),
+        "regra_unid": "percentual",
+        "apelidos": [
+            "bastonetes (%)", "bastonetes %", "bastonetes relativo",
+            "neutrofilos bastonetes (%)", "neutrofilos bastonetes %",
+        ],
+        "literatura": "band neutrophils left shift",
+    },
+    "Linfócitos (absoluto)": {
+        "grupo": "Hemograma",
+        "unidade": "/µL",
+        "cao": (1000.0, 4800.0),
+        "gato": (1500.0, 7000.0),
+        "milhar": True,
+        "regra_unid": "contagem_diferencial",
+        "apelidos": ["linfocitos", "linfocitos totais", "linfocitos (absoluto)", "linfocitos absoluto"],
+        "literatura": "lymphocytosis lymphopenia leukogram",
+    },
+    "Linfócitos (%)": {
+        "grupo": "Hemograma",
+        "unidade": "%",
+        "cao": (12.0, 30.0),
+        "gato": (20.0, 55.0),
+        "regra_unid": "percentual",
+        "apelidos": ["linfocitos (%)", "linfocitos %", "linfocitos relativo"],
+        "literatura": "lymphocytosis lymphopenia leukogram",
+    },
+    "Monócitos (absoluto)": {
+        "grupo": "Hemograma",
+        "unidade": "/µL",
+        "cao": (150.0, 1350.0),
+        "gato": (0.0, 850.0),
+        "milhar": True,
+        "regra_unid": "contagem_diferencial",
+        "apelidos": ["monocitos", "monocitos (absoluto)", "monocitos absoluto"],
+        "literatura": "monocytosis leukogram",
+    },
+    "Monócitos (%)": {
+        "grupo": "Hemograma",
+        "unidade": "%",
+        "cao": (3.0, 10.0),
+        "gato": (1.0, 4.0),
+        "regra_unid": "percentual",
+        "apelidos": ["monocitos (%)", "monocitos %", "monocitos relativo"],
+        "literatura": "monocytosis leukogram",
+    },
+    "Eosinófilos (absoluto)": {
+        "grupo": "Hemograma",
+        "unidade": "/µL",
+        "cao": (100.0, 1250.0),
+        "gato": (0.0, 1500.0),
+        "milhar": True,
+        "regra_unid": "contagem_diferencial",
+        "apelidos": ["eosinofilos", "eosinofilos (absoluto)", "eosinofilos absoluto"],
+        "literatura": "eosinophilia eosinopenia",
+    },
+    "Eosinófilos (%)": {
+        "grupo": "Hemograma",
+        "unidade": "%",
+        "cao": (2.0, 10.0),
+        "gato": (2.0, 12.0),
+        "regra_unid": "percentual",
+        "apelidos": ["eosinofilos (%)", "eosinofilos %", "eosinofilos relativo"],
+        "literatura": "eosinophilia eosinopenia",
+    },
+    "Basófilos (absoluto)": {
+        "grupo": "Hemograma",
+        "unidade": "/µL",
+        "cao": (0.0, 100.0),
+        "gato": (0.0, 100.0),
+        "milhar": True,
+        "regra_unid": "contagem_diferencial",
+        "apelidos": ["basofilos", "basofilos (absoluto)", "basofilos absoluto"],
+        "literatura": "basophilia",
+    },
+    "Basófilos (%)": {
+        "grupo": "Hemograma",
+        "unidade": "%",
+        "cao": (0.0, 1.0),
+        "gato": (0.0, 1.0),
+        "regra_unid": "percentual",
+        "apelidos": ["basofilos (%)", "basofilos %", "basofilos relativo"],
+        "literatura": "basophilia",
+    },
+    "Proteínas Totais Plasmáticas": {
+        "grupo": "Hemograma",
+        "unidade": "g/dL",
+        "cao": (6.0, 8.0),
+        "gato": (6.0, 8.0),
+        "regra_unid": "proteina_serica",
+        "apelidos": [
+            "proteinas totais plasmaticas", "proteina plasmatica",
+            "proteinas plasmaticas", "ppt", "ptp",
+        ],
+        "literatura": "plasma total protein hyperproteinemia hypoproteinemia",
+    },
+
+    # ==================== BIOQUÍMICA SÉRICA ====================
+    "Ureia": {
+        "grupo": "Bioquímica",
+        "unidade": "mg/dL",
+        "cao": (21.0, 60.0),
+        "gato": (42.0, 64.0),
+        "regra_unid": "ureia",
+        "apelidos": ["ureia", "urea", "ureia serica", "bun", "nitrogenio ureico", "blood urea nitrogen"],
+        "literatura": "blood urea nitrogen urea azotemia",
+    },
+    "Creatinina": {
+        "grupo": "Bioquímica",
+        "unidade": "mg/dL",
+        "cao": (0.5, 1.5),
+        "gato": (0.8, 1.8),
+        "regra_unid": "creatinina",
+        "apelidos": ["creatinina", "creatinina serica", "crea", "creatinine", "serum creatinine"],
+        "literatura": "serum creatinine azotemia renal function",
+    },
+    "SDMA": {
+        "grupo": "Bioquímica",
+        "unidade": "µg/dL",
+        "cao": (0.0, 14.0),
+        "gato": (0.0, 14.0),
+        "regra_unid": "sdma",
+        "apelidos": ["sdma", "dimetilarginina simetrica"],
+        "literatura": "symmetric dimethylarginine SDMA kidney function",
+    },
+    "ALT (TGP)": {
+        "grupo": "Bioquímica",
+        "unidade": "U/L",
+        "cao": (10.0, 100.0),
+        "gato": (10.0, 100.0),
+        "regra_unid": "enzima",
+        "apelidos": ["alt", "tgp", "alanina aminotransferase", "alt tgp", "tgp alt"],
+        "literatura": "alanine aminotransferase ALT liver enzyme",
+    },
+    "AST (TGO)": {
+        "grupo": "Bioquímica",
+        "unidade": "U/L",
+        "cao": (10.0, 66.0),
+        "gato": (10.0, 60.0),
+        "regra_unid": "enzima",
+        "apelidos": ["ast", "tgo", "aspartato aminotransferase", "ast tgo", "tgo ast"],
+        "literatura": "aspartate aminotransferase AST liver muscle",
+    },
+    "Fosfatase Alcalina": {
+        "grupo": "Bioquímica",
+        "unidade": "U/L",
+        "cao": (20.0, 150.0),
+        "gato": (10.0, 100.0),
+        "regra_unid": "enzima",
+        "apelidos": ["fosfatase alcalina", "fa", "alp", "fal", "alkp"],
+        "literatura": "alkaline phosphatase ALP liver enzyme",
+    },
+    "GGT": {
+        "grupo": "Bioquímica",
+        "unidade": "U/L",
+        "cao": (0.0, 10.0),
+        "gato": (0.0, 5.0),
+        "regra_unid": "enzima",
+        "apelidos": ["ggt", "gama gt", "gamaglutamiltransferase", "gama glutamil transferase"],
+        "literatura": "gamma-glutamyl transferase GGT cholestasis liver",
+    },
+    "Bilirrubina Total": {
+        "grupo": "Bioquímica",
+        "unidade": "mg/dL",
+        "cao": (0.0, 0.6),
+        "gato": (0.0, 0.4),
+        "regra_unid": "bilirrubina",
+        "apelidos": ["bilirrubina total", "bt", "tbil", "total bilirubin"],
+        "literatura": "hyperbilirubinemia bilirubin liver disease",
+    },
+    "Bilirrubina Direta": {
+        "grupo": "Bioquímica",
+        "unidade": "mg/dL",
+        "cao": (0.0, 0.3),
+        "gato": (0.0, 0.2),
+        "regra_unid": "bilirrubina",
+        "apelidos": ["bilirrubina direta", "bd", "bilirrubina conjugada"],
+        "literatura": "direct bilirubin conjugated hyperbilirubinemia",
+    },
+    "Bilirrubina Indireta": {
+        "grupo": "Bioquímica",
+        "unidade": "mg/dL",
+        "cao": (0.0, 0.3),
+        "gato": (0.0, 0.2),
+        "regra_unid": "bilirrubina",
+        "apelidos": ["bilirrubina indireta", "bi", "bilirrubina nao conjugada"],
+        "literatura": "indirect bilirubin unconjugated hyperbilirubinemia hemolysis",
+    },
+    "Glicose": {
+        "grupo": "Bioquímica",
+        "unidade": "mg/dL",
+        "cao": (70.0, 120.0),
+        "gato": (70.0, 150.0),
+        "regra_unid": "glicose",
+        "apelidos": ["glicose", "glicemia", "glucose", "glu"],
+        "literatura": "hyperglycemia hypoglycemia glucose",
+    },
+    "Proteínas Totais": {
+        "grupo": "Bioquímica",
+        "unidade": "g/dL",
+        "cao": (5.5, 7.5),
+        "gato": (6.0, 8.0),
+        "regra_unid": "proteina_serica",
+        "apelidos": ["proteinas totais", "proteina total", "proteinas totais sericas", "tp"],
+        "literatura": "hyperproteinemia OR hypoproteinemia OR total serum protein",
+    },
+    "Albumina": {
+        "grupo": "Bioquímica",
+        "unidade": "g/dL",
+        "cao": (2.3, 3.8),
+        "gato": (2.5, 3.9),
+        "regra_unid": "proteina_serica",
+        "apelidos": ["albumina", "alb", "albumin"],
+        "literatura": "hypoalbuminemia OR hyperalbuminemia OR serum albumin",
+    },
+    "Globulina": {
+        "grupo": "Bioquímica",
+        "unidade": "g/dL",
+        "cao": (2.5, 4.5),
+        "gato": (2.8, 5.1),
+        "regra_unid": "proteina_serica",
+        "apelidos": ["globulina", "globulinas", "glob", "globulin"],
+        "literatura": "hyperglobulinemia OR hypergammaglobulinemia OR serum globulin",
+    },
+    "Relação Albumina/Globulina": {
+        "grupo": "Bioquímica",
+        "unidade": "",
+        "cao": (0.6, 1.4),
+        "gato": (0.5, 1.2),
+        "regra_unid": "adimensional",
+        "apelidos": [
+            "relacao albumina/globulina", "relacao a/g", "relacao albumina globulina",
+            "a/g", "razao a/g", "indice a/g",
+        ],
+        "literatura": "albumin globulin ratio OR A:G ratio",
+    },
+    "Fósforo": {
+        "grupo": "Bioquímica",
+        "unidade": "mg/dL",
+        "cao": (2.5, 6.8),
+        "gato": (3.0, 7.0),
+        "regra_unid": "fosforo",
+        "apelidos": ["fosforo", "fosforo inorganico", "phos", "phosphorus"],
+        "literatura": "hyperphosphatemia hypophosphatemia phosphorus kidney disease",
+    },
+    "Cálcio": {
+        "grupo": "Bioquímica",
+        "unidade": "mg/dL",
+        "cao": (9.0, 11.8),
+        "gato": (8.5, 11.5),
+        "regra_unid": "calcio_total",
+        "apelidos": ["calcio", "calcio total", "calcio serico", "ca total"],
+        "literatura": "hypercalcemia hypocalcemia calcium",
+    },
+    "Cálcio Iônico": {
+        "grupo": "Bioquímica",
+        "unidade": "mmol/L",
+        "cao": (1.20, 1.45),
+        "gato": (1.15, 1.35),
+        "regra_unid": "calcio_ionico",
+        "apelidos": ["calcio ionico", "calcio ionizado", "ica", "ca++", "ionized calcium"],
+        "literatura": "ionized calcium hypercalcemia hypocalcemia",
+    },
+    "Colesterol": {
+        "grupo": "Bioquímica",
+        "unidade": "mg/dL",
+        "cao": (110.0, 320.0),
+        "gato": (65.0, 225.0),
+        "regra_unid": "colesterol",
+        "apelidos": ["colesterol", "colesterol total", "chol"],
+        "literatura": "hypercholesterolemia hypocholesterolemia cholesterol",
+    },
+    "Triglicerídeos": {
+        "grupo": "Bioquímica",
+        "unidade": "mg/dL",
+        "cao": (20.0, 150.0),
+        "gato": (25.0, 160.0),
+        "regra_unid": "triglicerideos",
+        "apelidos": ["triglicerideos", "triglicerides", "trig", "triglycerides"],
+        "literatura": "hypertriglyceridemia triglycerides hyperlipidemia",
+    },
+    "Sódio": {
+        "grupo": "Bioquímica",
+        "unidade": "mEq/L",
+        "cao": (141.0, 152.0),
+        "gato": (147.0, 156.0),
+        "regra_unid": "eletrolito_monovalente",
+        "apelidos": ["sodio", "na", "na+", "sodium"],
+        "literatura": "hypernatremia hyponatremia sodium",
+    },
+    "Potássio": {
+        "grupo": "Bioquímica",
+        "unidade": "mEq/L",
+        "cao": (3.6, 5.6),
+        "gato": (3.6, 5.5),
+        "regra_unid": "eletrolito_monovalente",
+        "apelidos": ["potassio", "k", "k+", "potassium"],
+        "literatura": "hyperkalemia hypokalemia potassium",
+    },
+    "Cloreto": {
+        "grupo": "Bioquímica",
+        "unidade": "mEq/L",
+        "cao": (105.0, 118.0),
+        "gato": (115.0, 126.0),
+        "regra_unid": "eletrolito_monovalente",
+        "apelidos": ["cloreto", "cloro", "cl", "cl-", "chloride"],
+        "literatura": "hyperchloremia hypochloremia chloride",
+    },
+
+    # ==================== URINÁLISE ====================
+    "pH Urinário": {
+        "grupo": "Urina",
+        "unidade": "",
+        "cao": (5.5, 7.5),
+        "gato": (5.5, 7.5),
+        "regra_unid": "adimensional",
+        "apelidos": ["ph", "ph urinario", "ph urina", "ph da urina"],
+        "literatura": "urine pH",
+    },
+    "Densidade Urinária": {
+        "grupo": "Urina",
+        "unidade": "",
+        "cao": (1.015, 1.045),
+        "gato": (1.035, 1.060),
+        "regra_unid": "densidade_urinaria",
+        "apelidos": ["densidade", "densidade urinaria", "du", "usg", "urine specific gravity"],
+        "literatura": "urine specific gravity renal concentrating ability",
+    },
+    "Volume Urinário": {
+        "grupo": "Urina",
+        "unidade": "mL",
+        "regra_unid": "volume_ml",
+        "apelidos": [
+            "volume", "volume ml", "volume urinario", "volume urinario ml",
+            "volume urinario (ml)",
+        ],
+        "literatura": "urine volume polyuria oliguria",
+    },
+    "Proteína Urinária": {
+        "grupo": "Urina",
+        "unidade": "mg/dL",
+        "cao": (0.0, 30.0),
+        "gato": (0.0, 30.0),
+        "regra_unid": "proteina_urinaria",
+        "apelidos": [
+            "proteina urinaria", "proteinas urinarias", "proteina na urina",
+            "proteina (urina)", "proteina urinaria mg dl", "proteinas urinarias mg dl",
+            "proteina urinaria g dl", "proteinas urinarias g dl",
+        ],
+        "literatura": "proteinuria urine protein dogs cats",
+    },
+    "Creatinina Urinária": {
+        "grupo": "Urina",
+        "unidade": "mg/dL",
+        "regra_unid": "creatinina_urinaria",
+        "apelidos": [
+            "creatinina urinaria", "creatinina na urina", "creatinina (urina)",
+            "creatinina urina", "creatinina urinaria mg dl", "creatinina urinaria g dl",
+            "creatinina urinaria mmol l",
+        ],
+        "literatura": "urine creatinine protein creatinine ratio",
+    },
+    "Relação Proteína/Creatinina Urinária": {
+        "grupo": "Urina",
+        "unidade": "",
+        "cao": (0.0, 0.2),
+        "gato": (0.0, 0.2),
+        "regra_unid": "upc",
+        "apelidos": [
+            "relacao proteina/creatinina", "relacao proteina creatinina",
+            "relacao proteina/creatinina urinaria", "relacao p/c urinaria",
+            "upc", "rpc", "pu/cu", "indice proteina/creatinina",
+        ],
+        "literatura": "urine protein creatinine ratio proteinuria UPC",
+    },
+    "Hemácias na Urina": {
+        "grupo": "Urina",
+        "unidade": "/campo",
+        "cao": (0.0, 5.0),
+        "gato": (0.0, 5.0),
+        "regra_unid": "campo_urina",
+        "apelidos": [
+            "hemacias na urina", "hemacias urinarias", "hemacias (urina)",
+            "hemacias na urina (por ml)", "hemacias por ml", "eritrocitos na urina",
+        ],
+        "literatura": "hematuria urine sediment erythrocytes",
+    },
+    "Leucócitos na Urina": {
+        "grupo": "Urina",
+        "unidade": "/campo",
+        "cao": (0.0, 5.0),
+        "gato": (0.0, 5.0),
+        "regra_unid": "campo_urina",
+        "apelidos": [
+            "leucocitos na urina", "leucocitos urinarios", "leucocitos (urina)",
+            "piocitos", "piocitos na urina",
+        ],
+        "literatura": "pyuria urine sediment leukocytes urinary tract infection",
+    },
+    "Cilindros Hialinos": {
+        "grupo": "Urina",
+        "unidade": "/campo",
+        "regra_unid": "campo_urina",
+        "apelidos": [
+            "cilindros hialinos", "cilindros hialinos (por campo)",
+            "cilindros hialinos por cpa",
+        ],
+        "literatura": "hyaline casts cylindruria urinalysis",
+    },
+    "Células Caudadas": {
+        "grupo": "Urina",
+        "unidade": "/campo",
+        "regra_unid": "campo_urina",
+        "apelidos": [
+            "celulas caudadas", "celulas caudadas (por campo)", "celulas caudadas por cga",
+        ],
+        "literatura": "urine sediment epithelial cells urinalysis",
+    },
+    "Células de Transição": {
+        "grupo": "Urina",
+        "unidade": "/campo",
+        "regra_unid": "campo_urina",
+        "apelidos": [
+            "celulas de transicao", "celulas de transicao (por campo)",
+            "celulas transicionais", "celulas transicionais por cga",
+        ],
+        "literatura": "transitional epithelial cells urinalysis",
+    },
 }
+
+# ==============================================================================
+# DERIVADOS AUTOMÁTICOS (RETROCOMPATIBILIDADE TOTAL COM O RESTANTE DO APP)
+# ==============================================================================
+_APELIDOS = {nome: cfg.get("apelidos", []) for nome, cfg in CATALOGO_CLINICO_PADRAO.items()}
+
+REFERENCIAS_PADRAO = {
+    nome: {
+        "cao": cfg["cao"],
+        "gato": cfg["gato"],
+        "unidade": cfg["unidade"],
+        **({"milhar": True} if cfg.get("milhar") else {}),
+    }
+    for nome, cfg in CATALOGO_CLINICO_PADRAO.items()
+    if "cao" in cfg and "gato" in cfg
+}
+
+_PARAMS_ACOMPANHAMENTO = tuple(
+    nome for nome, cfg in CATALOGO_CLINICO_PADRAO.items()
+    if cfg["grupo"] == "Acompanhamento"
+)
+
+_UNIDADE_PADRAO = {
+    nome: cfg["unidade"] for nome, cfg in CATALOGO_CLINICO_PADRAO.items()
+}
+
+_GRUPO_HEMOGRAMA = {
+    nome for nome, cfg in CATALOGO_CLINICO_PADRAO.items()
+    if cfg["grupo"] == "Hemograma"
+}
+
+_GRUPO_BIOQUIMICA = {
+    nome for nome, cfg in CATALOGO_CLINICO_PADRAO.items()
+    if cfg["grupo"] == "Bioquímica"
+}
+
+_ORDEM_GRUPOS = ["Acompanhamento", "Hemograma", "Bioquímica", "Urina", "Citologia", "Outros"]
+
+_CONTAGENS_ABSOLUTAS = {
+    nome for nome, cfg in CATALOGO_CLINICO_PADRAO.items()
+    if cfg.get("regra_unid") == "contagem_diferencial"
+}
+
+_TERMOS_LITERATURA_VET = {
+    nome: cfg["literatura"] for nome, cfg in CATALOGO_CLINICO_PADRAO.items()
+    if cfg.get("literatura")
+}
+
+_RE_PARAM_IGNORADO = re.compile(r"^(idade( |$)|numero (de )?afericoes)")
+
 _ALIAS_MAP = {}
 for _nome, _lista in _APELIDOS.items():
     _ALIAS_MAP[_chave_param(_nome)] = _nome
     for _ap in _lista:
         _ALIAS_MAP[_chave_param(_ap)] = _nome
 
-# Estas estruturas são recarregadas com o catálogo persistido do paciente ativo.
 _CATALOGO_ALIAS_ATIVO = {}
 _CATALOGO_UNIDADES_ATIVO = {}
 _CATALOGO_GRUPOS_ATIVO = {}
@@ -967,83 +1675,61 @@ def configurar_catalogo_parametros(catalogo):
     _CATALOGO_GRUPOS_ATIVO = grupos
 
 
-def normalizar_nome_parametro(nome):
-    """Padroniza aliases conhecidos e aliases permanentes do paciente ativo."""
+# Qualificadores que NUNCA podem ser descartados ao limpar parênteses
+# (evita misturar Creatinina sérica com Creatinina Urinária, Cálcio com Cálcio Iônico, etc.)
+_RE_QUALIFICADOR_PROIBIDO = re.compile(
+    r"\(\s*(%|abs|relat|urin|ionic|ioniz|plasm|diret|indiret|livre|total)",
+    re.I,
+)
+
+
+def normalizar_nome_parametro(nome, unidade=""):
+    """Padroniza nomes preservando a distinção entre soro/urina, total/iônico e %/absoluto."""
     original = str(nome).strip()
-    if re.search(r"\(\s*(%|abs|relat)", original, re.I):
-        candidatos = [_chave_param(original)]          # '(%)' e '(absoluto)' são grandezas diferentes
+    chave_full = _chave_param(original)
+
+    # 1) Se o nome vier sem "(%)" mas a unidade for "%", redireciona diferenciais para a versão "(%)"
+    u_limpa = re.sub(r"\s+", "", str(unidade or "")).lower()
+    if u_limpa == "%" and "(%)" not in original and not re.search(r"abs", chave_full):
+        cand_pct = _chave_param(f"{re.sub(r'\(.*?\)', '', original).strip()} (%)")
+        if cand_pct in _ALIAS_MAP:
+            return _ALIAS_MAP[cand_pct]
+
+    # 2) Se tiver qualificador crítico nos parênteses, não testa a versão sem parênteses
+    if _RE_QUALIFICADOR_PROIBIDO.search(original):
+        candidatos = [chave_full]
     else:
-        candidatos = [_chave_param(original), _chave_param(re.sub(r"\(.*?\)", "", original))]
-        candidatos += [_chave_param(m) for m in re.findall(r"\((.*?)\)", original)]
+        sem_par = _chave_param(re.sub(r"\(.*?\)", "", original))
+        dentro_par = [_chave_param(m) for m in re.findall(r"\((.*?)\)", original)]
+        candidatos = [chave_full, sem_par] + dentro_par
+
     for c in candidatos:
         if c in _CATALOGO_ALIAS_ATIVO:
             return _CATALOGO_ALIAS_ATIVO[c]
         if c in _ALIAS_MAP:
             return _ALIAS_MAP[c]
+
     if "_" in original and " " not in original:
         return original.replace("_", " ").strip().capitalize()
     return original
 
-# Faixas GENÉRICAS (variam por laboratório; a faixa impressa no laudo sempre prevalece)
-# milhar=True: o valor pode vir em /µL ou em x10³/µL; a faixa é ajustada automaticamente.
-REFERENCIAS_PADRAO = {
-    "Hemácias": {"cao": (5.5, 8.5), "gato": (5.0, 10.0), "unidade": "milhões/µL"},
-    "Hemoglobina": {"cao": (12.0, 18.0), "gato": (8.0, 15.0), "unidade": "g/dL"},
-    "Hematócrito": {"cao": (37.0, 55.0), "gato": (24.0, 45.0), "unidade": "%"},
-    "VCM": {"cao": (60.0, 77.0), "gato": (39.0, 55.0), "unidade": "fL"},
-    "HCM": {"cao": (19.5, 24.5), "gato": (13.0, 17.0), "unidade": "pg"},
-    "CHCM": {"cao": (32.0, 36.0), "gato": (30.0, 36.0), "unidade": "g/dL"},
-    "Leucócitos": {"cao": (6000, 17000), "gato": (5500, 19500), "unidade": "/µL", "milhar": True},
-    "Plaquetas": {"cao": (200000, 500000), "gato": (300000, 800000), "unidade": "/µL", "milhar": True},
-    "Ureia": {"cao": (21.0, 60.0), "gato": (42.0, 64.0), "unidade": "mg/dL"},
-    "Creatinina": {"cao": (0.5, 1.5), "gato": (0.8, 1.8), "unidade": "mg/dL"},
-    "ALT (TGP)": {"cao": (10.0, 100.0), "gato": (10.0, 100.0), "unidade": "U/L"},
-    "Fosfatase Alcalina": {"cao": (20.0, 150.0), "gato": (10.0, 100.0), "unidade": "U/L"},
-    "Glicose": {"cao": (70.0, 120.0), "gato": (70.0, 150.0), "unidade": "mg/dL"},
-    "Proteínas Totais": {"cao": (5.5, 7.5), "gato": (6.0, 8.0), "unidade": "g/dL"},
-    "Albumina": {"cao": (2.3, 3.8), "gato": (2.5, 3.9), "unidade": "g/dL"},
-    "Fósforo": {"cao": (2.5, 6.8), "gato": (3.0, 7.0), "unidade": "mg/dL"},
-    "Cálcio": {"cao": (9.0, 11.8), "gato": (8.5, 11.5), "unidade": "mg/dL"},
-    "Colesterol": {"cao": (110.0, 320.0), "gato": (65.0, 225.0), "unidade": "mg/dL"},
-    "Sódio": {"cao": (141.0, 152.0), "gato": (147.0, 156.0), "unidade": "mEq/L"},
-    "Potássio": {"cao": (3.6, 5.6), "gato": (3.6, 5.5), "unidade": "mEq/L"},
-    "SDMA": {"cao": (0.0, 14.0), "gato": (0.0, 14.0), "unidade": "µg/dL"},
-    "Bilirrubina Total": {"cao": (0.0, 0.6), "gato": (0.0, 0.4), "unidade": "mg/dL"},
-}
-
-# --- Acompanhamento, grupos, parâmetros ignorados e escala de unidades ---
-_PARAMS_ACOMPANHAMENTO = ("Peso", "Pressão Arterial Sistólica", "Pressão Arterial Diastólica", "Pressão Arterial Média",
-                          "Pressão Arterial Máxima", "Pressão Arterial Mínima", "Temperatura",
-                          "Frequência Cardíaca", "Frequência Respiratória")
-_UNIDADE_PADRAO = {"Peso": "kg", "Temperatura": "°C", "Frequência Cardíaca": "bpm", "Frequência Respiratória": "mpm",
-                   **{n: "mmHg" for n in _PARAMS_ACOMPANHAMENTO if n.startswith("Pressão")}}
-_GRUPO_HEMOGRAMA = {"Hemácias", "Hemoglobina", "Hematócrito", "VCM", "HCM", "CHCM", "Leucócitos", "Plaquetas",
-                    "Neutrófilos", "Segmentados", "Bastonetes", "Linfócitos", "Monócitos", "Eosinófilos", "Basófilos",
-                    "Neutrófilos Segmentados", "Neutrófilos Bastonetes"}
-_GRUPO_BIOQUIMICA = {"Ureia", "Creatinina", "ALT (TGP)", "Fosfatase Alcalina", "Glicose", "Proteínas Totais",
-                     "Proteínas Totais Plasmáticas", "Albumina", "Globulina", "Relação Albumina/Globulina", "Fósforo",
-                     "Cálcio", "Cálcio Iônico", "Colesterol", "Sódio", "Potássio", "SDMA", "Bilirrubina Total"}
-_ORDEM_GRUPOS = ["Acompanhamento", "Hemograma", "Bioquímica", "Urina", "Citologia", "Outros"]
-_CONTAGENS_ABSOLUTAS = {"Neutrófilos", "Segmentados", "Bastonetes", "Linfócitos", "Monócitos", "Eosinófilos", "Basófilos"}
-_RE_PARAM_IGNORADO = re.compile(r"^(idade( |$)|numero (de )?afericoes)")
 
 def grupo_parametro(nome):
     nome_pad = normalizar_nome_parametro(nome)
-    base = re.sub(r"\s*\(.*?\)\s*", "", str(nome_pad)).strip()
-    grupo_personalizado = _CATALOGO_GRUPOS_ATIVO.get(_chave_param(nome_pad))
+    # Remove sufixo "[unidade]" caso algum parâmetro desconhecido tenha sido separado
+    nome_sem_colchete = re.sub(r"\s+\[[^]]+\]$", "", str(nome_pad)).strip()
+    grupo_personalizado = _CATALOGO_GRUPOS_ATIVO.get(_chave_param(nome_sem_colchete))
     if grupo_personalizado:
         return grupo_personalizado
-    if nome_pad in _PARAMS_ACOMPANHAMENTO:
-        return "Acompanhamento"
-    if "citolog" in _chave_param(nome_pad):
+    cfg = CATALOGO_CLINICO_PADRAO.get(nome_sem_colchete)
+    if cfg:
+        return cfg["grupo"]
+    if "citolog" in _chave_param(nome_sem_colchete):
         return "Citologia"
-    if re.search(r"urin|por campo|na urina", _chave_param(nome_pad)):
+    if re.search(r"urin|por campo|na urina", _chave_param(nome_sem_colchete)):
         return "Urina"
-    if base in _GRUPO_HEMOGRAMA:
-        return "Hemograma"
-    if base in _GRUPO_BIOQUIMICA:
-        return "Bioquímica"
     return "Outros"
+
 
 def motivo_parametro_ignorado(nome_pad, tipo=""):
     """Texto do motivo se o parâmetro NÃO é uma medida clínica (dose, idade...) e não deve ir aos gráficos."""
@@ -1053,101 +1739,306 @@ def motivo_parametro_ignorado(nome_pad, tipo=""):
         return "valor de receita (dose, quantidade etc.): só peso e sinais vitais entram"
     return ""
 
+
+# ==============================================================================
+# MOTOR ÚNICO DE CANONICALIZAÇÃO E CONVERSÃO DE UNIDADES
+# ==============================================================================
+def _normalizar_token_unidade(unidade):
+    """Normaliza grafias equivalentes de unidades para facilitar a conversão."""
+    u = str(unidade or "").strip()
+    if not u or u in ("-", "—", "n/a", "N/A", "none", "None"):
+        return ""
+    u = (
+        u.replace("μ", "µ")
+        .replace("uL", "µL")
+        .replace("ul", "µL")
+        .replace("umol", "µmol")
+        .replace("ug", "µg")
+        .replace("ukat", "µkat")
+        .replace("×", "x")
+        .replace("*", "x")
+        .replace("³", "^3")
+        .replace("⁶", "^6")
+        .replace("⁹", "^9")
+        .replace("¹²", "^12")
+        .replace("mm3", "mm^3")
+    )
+    u = re.sub(r"\s+", "", u).lower()
+    # Equivalências universais de grafia
+    mapa_canon = {
+        "mg/dl": "mg/dL", "mgdl": "mg/dL",
+        "g/dl": "g/dL", "gdl": "g/dL",
+        "g/l": "g/L", "gl": "g/L",
+        "mg/l": "mg/L", "mgl": "mg/L",
+        "µg/dl": "µg/dL", "mcg/dl": "µg/dL",
+        "µg/l": "µg/L", "mcg/l": "µg/L", "ng/ml": "µg/L",
+        "µmol/l": "µmol/L", "mcmol/l": "µmol/L",
+        "mmol/l": "mmol/L",
+        "meq/l": "mEq/L",
+        "u/l": "U/L", "ui/l": "U/L", "iu/l": "U/L",
+        "µkat/l": "µkat/L", "nkat/l": "nkat/L",
+        "mmhg": "mmHg", "cmhg": "cmHg", "kpa": "kPa",
+        "kg": "kg", "g": "g", "gr": "g", "gramas": "g", "lb": "lb", "lbs": "lb",
+        "ml": "mL", "l": "L", "dl": "dL",
+        "fl": "fL", "pg": "pg", "%": "%",
+        "l/l": "L/L", "v/v": "L/L",
+        "c": "°C", "°c": "°C", "ºc": "°C",
+        "f": "°F", "°f": "°F", "ºf": "°F",
+        "bpm": "bpm", "bat/min": "bpm", "b/min": "bpm",
+        "mpm": "mpm", "mrpm": "mpm", "irpm": "mpm", "rpm": "mpm", "mov/min": "mpm",
+        "/µl": "/µL", "µl": "/µL", "cel/µl": "/µL", "células/µl": "/µL", "celulas/µl": "/µL",
+        "/mm^3": "/µL", "mm^3": "/µL", "cel/mm^3": "/µL", "células/mm^3": "/µL", "celulas/mm^3": "/µL",
+        "x10^3/µl": "x10³/µL", "10^3/µl": "x10³/µL", "x10^3/mm^3": "x10³/µL", "10^3/mm^3": "x10³/µL",
+        "mil/µl": "x10³/µL", "mil/mm^3": "x10³/µL", "k/µl": "x10³/µL",
+        "x10^9/l": "x10³/µL", "10^9/l": "x10³/µL", "g/l_cel": "x10³/µL",
+        "x10^6/µl": "milhões/µL", "10^6/µl": "milhões/µL",
+        "x10^6/mm^3": "milhões/µL", "10^6/mm^3": "milhões/µL",
+        "milhoes/µl": "milhões/µL", "milhões/µl": "milhões/µL",
+        "milhoes/mm^3": "milhões/µL", "milhões/mm^3": "milhões/µL",
+        "m/µl": "milhões/µL", "x10^12/l": "milhões/µL", "10^12/l": "milhões/µL", "t/l": "milhões/µL",
+        "g/g": "adimensional", "mg/mg": "adimensional",
+        "mg/g": "mg/g", "mg/mmol": "mg/mmol", "g/mol": "mg/mmol", "g/mmol": "g/mmol",
+        "g/ml": "g/mL", "g/cm^3": "g/mL",
+        "/campo": "/campo", "porcampo": "/campo", "/cga": "/campo", "/cpa": "/campo", "cga": "/campo", "cpa": "/campo",
+    }
+    return mapa_canon.get(u, str(unidade).strip())
+
+
+def _inferir_unidade_de_chave(nome_original):
+    """Recupera unidade embutida em nomes antigos (ex.: creatinina_urinaria_mg_dl, peso_kg)."""
+    chave = _chave_param(nome_original)
+    if re.search(r"\bmg\s*/?\s*dl\b", chave):
+        return "mg/dL"
+    if re.search(r"\bg\s*/?\s*dl\b", chave):
+        return "g/dL"
+    if re.search(r"\bmmol\s*/?\s*l\b", chave):
+        return "mmol/L"
+    if re.search(r"\bumol\s*/?\s*l\b", chave):
+        return "µmol/L"
+    if re.search(r"\bmmhg\b", chave):
+        return "mmHg"
+    if re.search(r"\bcmhg\b", chave):
+        return "cmHg"
+    if re.search(r"\bpeso kg\b", chave) or chave.endswith(" kg"):
+        return "kg"
+    if re.search(r"\bvolume ml\b", chave) or chave.endswith(" ml"):
+        return "mL"
+    return ""
+
+
+# Tabela declarativa de fatores multiplicativos (valor_padrao = valor_origem * fator)
+# Cada entrada mapeia regra_unid -> {unidade_origem_canonica: fator}
+_FATORES_CONVERSAO = {
+    "peso": {"kg": 1.0, "g": 0.001, "lb": 0.45359237},
+    "pressao": {"mmHg": 1.0, "cmHg": 10.0, "kPa": 7.5006168},
+    "fc": {"bpm": 1.0},
+    "fr": {"mpm": 1.0},
+    "fl": {"fL": 1.0},
+    "pg": {"pg": 1.0},
+    "percentual": {"%": 1.0},
+    "adimensional": {"": 1.0, "adimensional": 1.0},
+    "volume_ml": {"mL": 1.0, "L": 1000.0, "dL": 100.0},
+    "campo_urina": {"/campo": 1.0},
+    "hemacias": {"milhões/µL": 1.0, "x10³/µL": 0.001, "/µL": 1e-6},
+    "hemoglobina": {"g/dL": 1.0, "g/L": 0.1, "mmol/L": 1.6114},
+    "hematocrito": {"%": 1.0, "L/L": 100.0},
+    "chcm": {"g/dL": 1.0, "%": 1.0, "g/L": 0.1},
+    "contagem_celulas": {"/µL": 1.0, "x10³/µL": 1000.0, "milhões/µL": 1e6},
+    "contagem_diferencial": {"/µL": 1.0, "x10³/µL": 1000.0, "milhões/µL": 1e6},
+    "proteina_serica": {"g/dL": 1.0, "g/L": 0.1, "mg/dL": 0.001, "mg/L": 0.0001},
+    "proteina_urinaria": {"mg/dL": 1.0, "g/dL": 1000.0, "g/L": 100.0, "mg/L": 0.1},
+    "creatinina": {"mg/dL": 1.0, "µmol/L": 1.0 / 88.4, "mmol/L": 11.312, "mg/L": 0.1, "g/L": 100.0, "g/dL": 1000.0},
+    "creatinina_urinaria": {"mg/dL": 1.0, "g/dL": 1000.0, "g/L": 100.0, "mg/L": 0.1, "mmol/L": 11.312, "µmol/L": 1.0 / 88.4},
+    "ureia": {"mg/dL": 1.0, "mmol/L": 6.006, "g/L": 100.0, "mg/L": 0.1},
+    "sdma": {"µg/dL": 1.0, "µmol/L": 20.225, "µg/L": 0.1, "mg/dL": 1000.0, "mg/L": 100.0},
+    "enzima": {"U/L": 1.0, "µkat/L": 60.0, "nkat/L": 0.06},
+    "bilirrubina": {"mg/dL": 1.0, "µmol/L": 1.0 / 17.104, "mg/L": 0.1},
+    "glicose": {"mg/dL": 1.0, "mmol/L": 18.0182, "g/L": 100.0, "g/dL": 1000.0},
+    "fosforo": {"mg/dL": 1.0, "mmol/L": 3.097},
+    "calcio_total": {"mg/dL": 1.0, "mmol/L": 4.008, "mEq/L": 2.004},
+    "calcio_ionico": {"mmol/L": 1.0, "mg/dL": 1.0 / 4.008, "mEq/L": 0.5},
+    "colesterol": {"mg/dL": 1.0, "mmol/L": 38.67, "g/L": 100.0},
+    "triglicerideos": {"mg/dL": 1.0, "mmol/L": 88.57, "g/L": 100.0},
+    "eletrolito_monovalente": {"mEq/L": 1.0, "mmol/L": 1.0},
+    "densidade_urinaria": {"": 1.0, "adimensional": 1.0, "g/mL": 1.0},
+    "upc": {"": 1.0, "adimensional": 1.0, "mg/g": 0.001, "mg/mmol": 1.0 / 113.12, "g/mmol": 8.84},
+}
+
+
+def _arredondar_clinico(v, regra):
+    if v is None:
+        return None
+    casas = 3 if regra in ("densidade_urinaria", "peso", "upc", "calcio_ionico") else 2
+    if regra in ("contagem_celulas", "contagem_diferencial", "pressao", "fc", "fr"):
+        return round(v, 1) if abs(v - round(v)) > 1e-4 else float(round(v))
+    return round(float(v), casas)
+
+
+def converter_para_unidade_padrao(nome_original, nome_pad, valor, unidade="", ref_min=None, ref_max=None):
+    """Converte valor, ref_min e ref_max para a unidade canônica única do parâmetro.
+
+    Devolve (valor_conv, unidade_padrao, ref_min_conv, ref_max_conv, convertido_bool).
+    """
+    if valor is None:
+        return None, str(unidade or "").strip(), ref_min, ref_max, False
+
+    cfg = CATALOGO_CLINICO_PADRAO.get(nome_pad)
+    u_orig = _normalizar_token_unidade(unidade) or _inferir_unidade_de_chave(nome_original)
+
+    if not cfg:
+        # Parâmetro personalizado ou fora do catálogo: apenas canonicaliza a grafia da unidade
+        u_cat = _CATALOGO_UNIDADES_ATIVO.get(_chave_param(nome_pad), "")
+        u_final = u_orig or _normalizar_token_unidade(u_cat) or u_cat
+        return float(valor), u_final, ref_min, ref_max, (u_final != str(unidade or "").strip())
+
+    unid_alvo = cfg["unidade"]
+    regra = cfg.get("regra_unid", "")
+    v = float(valor)
+    rmin = None if ref_min is None or pd.isna(ref_min) else float(ref_min)
+    rmax = None if ref_max is None or pd.isna(ref_max) else float(ref_max)
+    convertido = False
+
+    # --- Caso especial 1: BUN -> Ureia (mg/dL) ---
+    eh_bun = bool(re.search(r"\b(bun|nitrogenio ureico|blood urea nitrogen)\b", _chave_param(nome_original)))
+    if nome_pad == "Ureia" and eh_bun:
+        fator_bun = 6.006 if u_orig == "mmol/L" else 2.1428
+        v = v * fator_bun
+        rmin = rmin * fator_bun if rmin is not None else None
+        rmax = rmax * fator_bun if rmax is not None else None
+        return _arredondar_clinico(v, regra), unid_alvo, _arredondar_clinico(rmin, regra), _arredondar_clinico(rmax, regra), True
+
+    # --- Caso especial 2: Temperatura (°F -> °C) ---
+    if regra == "temperatura":
+        eh_f = (u_orig == "°F") or (not u_orig and 95.0 <= v <= 112.0)
+        if eh_f:
+            f2c = lambda x: (x - 32.0) * 5.0 / 9.0
+            v = f2c(v)
+            rmin = f2c(rmin) if rmin is not None else None
+            rmax = f2c(rmax) if rmax is not None else None
+            convertido = True
+        return _arredondar_clinico(v, regra), unid_alvo, _arredondar_clinico(rmin, regra), _arredondar_clinico(rmax, regra), convertido
+
+    # --- Caso especial 3: Densidade Urinária sem ponto (1035 -> 1.035) ---
+    if regra == "densidade_urinaria":
+        if 1000.0 <= v <= 1090.0:
+            v = v / 1000.0
+            convertido = True
+        if rmin is not None and 1000.0 <= rmin <= 1090.0:
+            rmin = rmin / 1000.0
+        if rmax is not None and 1000.0 <= rmax <= 1090.0:
+            rmax = rmax / 1000.0
+        return _arredondar_clinico(v, regra), unid_alvo, _arredondar_clinico(rmin, regra), _arredondar_clinico(rmax, regra), convertido
+
+    # --- Conversão multiplicativa explícita por unidade conhecida ---
+    tabela_fatores = _FATORES_CONVERSAO.get(regra, {})
+    fator = tabela_fatores.get(u_orig) if u_orig in tabela_fatores else None
+
+    if fator is not None:
+        if fator != 1.0:
+            v = v * fator
+            # Só converte referência se ela parecer estar na mesma escala de origem
+            rmin = rmin * fator if rmin is not None else None
+            rmax = rmax * fator if rmax is not None else None
+            convertido = True
+    else:
+        # --- Heurísticas seguras quando a unidade veio vazia ou ambígua ---
+        fator_h = 1.0
+        if regra == "pressao" and not u_orig and 5.0 <= v <= 30.0:
+            # Ex.: anotação "14" ou "14.5" em cmHg -> 140 / 145 mmHg
+            fator_h = 10.0
+        elif regra == "hematocrito" and not u_orig and 0.0 < v <= 1.0:
+            # Ex.: 0.42 L/L -> 42 %
+            fator_h = 100.0
+        elif regra == "hemacias" and v > 100000.0:
+            # Ex.: 6500000 /µL -> 6.5 milhões/µL
+            fator_h = 1e-6
+        elif regra == "hemacias" and v > 100.0:
+            # Ex.: 6500 mil/µL -> 6.5 milhões/µL
+            fator_h = 0.001
+        elif regra == "contagem_celulas" and 0.0 < v < 1000.0:
+            # Ex.: Leucócitos 12.4 ou Plaquetas 310 (x10³/µL) -> /µL
+            fator_h = 1000.0
+        elif regra == "contagem_diferencial" and 0.0 < v < 100.0:
+            # Ponto de milhar lido como decimal: 2.496 -> 2496 /µL
+            milesimos = round(v * 1000)
+            if abs(v * 1000 - milesimos) < 1e-6 and milesimos % 10 != 0:
+                fator_h = 1000.0
+        elif regra == "creatinina" and not u_orig and v > 25.0:
+            # Creatinina sérica > 25 sem unidade é praticamente certo µmol/L
+            fator_h = 1.0 / 88.4
+        elif regra == "calcio_ionico" and not u_orig and 3.0 <= v <= 8.0:
+            # Cálcio iônico entre 3 e 8 sem unidade está em mg/dL -> mmol/L
+            fator_h = 1.0 / 4.008
+        elif regra == "proteina_serica" and not u_orig and v > 20.0:
+            # Proteínas totais / Albumina / Globulina > 20 sem unidade está em g/L -> g/dL
+            fator_h = 0.1
+        elif regra == "hemoglobina" and not u_orig and v > 30.0:
+            # Hemoglobina > 30 sem unidade está em g/L -> g/dL
+            fator_h = 0.1
+
+        if fator_h != 1.0:
+            v = v * fator_h
+            # Na heurística de milhar, só escala a referência se também estiver na escala reduzida
+            if rmin is not None:
+                rmin = rmin * fator_h if not (fator_h == 1000.0 and abs(rmin) >= 1000.0) else rmin
+            if rmax is not None:
+                rmax = rmax * fator_h if not (fator_h == 1000.0 and abs(rmax) >= 1000.0) else rmax
+            convertido = True
+
+    return (
+        _arredondar_clinico(v, regra),
+        unid_alvo,
+        _arredondar_clinico(rmin, regra),
+        _arredondar_clinico(rmax, regra),
+        convertido,
+    )
+
+
+def _inferir_unidade_parametro(nome_original, unidade, nome_pad):
+    """Mantida por retrocompatibilidade: devolve a unidade canônica do parâmetro."""
+    cfg = CATALOGO_CLINICO_PADRAO.get(nome_pad)
+    if cfg:
+        return cfg["unidade"]
+    u = _normalizar_token_unidade(unidade) or _inferir_unidade_de_chave(nome_original)
+    if u:
+        return u
+    return _CATALOGO_UNIDADES_ATIVO.get(_chave_param(nome_pad), "")
+
+
 def _ajustar_escala(nome, valor, unid):
-    """Uniformiza contagens de glóbulos para /µL e devolve (valor, unidade, fator).
-    Corrige laudos em x10³/µL e o ponto de milhar lido como decimal (ex.: 2.496 -> 2496)."""
-    base = re.sub(r"\s*\(.*?\)", "", nome).strip()
-    eh_contagem = base in ("Leucócitos", "Plaquetas") or base in _CONTAGENS_ABSOLUTAS
-    if not eh_contagem or "%" in nome or "%" in (unid or ""):
-        return valor, unid, 1
-    if re.search(r"10\s*(\^\s*3|³|e3)|mil/", (unid or "").lower()):
-        return valor * 1000, "/µL", 1000
-    if base in ("Leucócitos", "Plaquetas") and 0 < valor < 1000:
-        return valor * 1000, "/µL", 1000
-    if base in _CONTAGENS_ABSOLUTAS and 0 < valor < 100:
-        milesimos = round(valor * 1000)
-        if abs(valor * 1000 - milesimos) < 1e-6 and milesimos % 10 != 0:      # exatamente 3 casas: 2.496, 7.384
-            return float(milesimos), unid or "/µL", 1000
-    return valor, unid, 1
+    """Mantida por retrocompatibilidade: delega ao motor unificado."""
+    v, u, _, _, conv = converter_para_unidade_padrao(nome, nome, valor, unid)
+    fator = (v / valor) if (conv and valor) else 1.0
+    return v, u, fator
 
-_RE_GATO = re.compile(r"\b(gat[oa]s?|gatinh[oa]s?|felin[oa]s?|cat|persa|siames|siamesa|maine coon|angora|sphynx|ragdoll|british shorthair)\b")
-_RE_CAO = re.compile(r"\b(cao|caes|cachorr[oa]|canin[oa]|dog)\b")
 
-def detectar_especie(texto):
-    t = _chave(texto or "")
-    if _RE_CAO.search(t):            # "Cão ..." escrito explicitamente vence o nome da raça
-        return "cao"
-    return "gato" if _RE_GATO.search(t) else "cao"
+# ==============================================================================
+# NORMALIZAÇÃO E DETECÇÃO DE DUPLICIDADES (JÁ COM CONVERSÃO DE UNIDADE)
+# ==============================================================================
+_RE_PONTO_DECIMAL = re.compile(r"densidade|relacao|creatinina|albumina|globulina|calcio|\bph\b|\bu?pc\b|\brpc\b|sdma")
 
-def ref_valida(rmin, rmax):
-    try:
-        return (rmin is not None and rmax is not None and not pd.isna(rmin)
-                and not pd.isna(rmax) and float(rmax) > float(rmin))
-    except (TypeError, ValueError):
-        return False
-
-def _normalizar_faixa(rmin, rmax):
-    rmin = None if rmin is None or pd.isna(rmin) else float(rmin)
-    rmax = None if rmax is None or pd.isna(rmax) else float(rmax)
-    if rmax is None or rmax <= 0:
-        return None, None
-    if rmin is None:
-        rmin = 0.0                      # laudos do tipo "até 14"
-    return (rmin, rmax) if rmax > rmin else (None, None)
-
-ROTULO_STATUS = {"normal": "🟢 Normal", "abaixo": "🔻 Abaixo", "acima": "🔺 Acima", "sem_ref": "⚪ Sem referência"}
-_ORDEM_STATUS = {"acima": 0, "abaixo": 1, "normal": 2, "sem_ref": 3}
-
-def classificar_valor(valor, rmin, rmax):
-    if not ref_valida(rmin, rmax):
-        return "sem_ref"
-    if valor < rmin:
-        return "abaixo"
-    if valor > rmax:
-        return "acima"
-    return "normal"
-
-_RE_PONTO_DECIMAL = re.compile(r"densidade|relacao|creatinina|\bph\b|\bu?pc\b|\brpc\b")
 
 def extrair_valor_param(bruto, nome=""):
     """Aceita {'valor':..,'unidade':..,'ref_min':..,'ref_max':..} ou um número simples."""
     dec = bool(nome) and bool(_RE_PONTO_DECIMAL.search(_chave_param(nome)))
     if isinstance(bruto, dict):
-        return (para_numero(bruto.get("valor"), dec), str(bruto.get("unidade") or "").strip(),
-                para_numero(bruto.get("ref_min"), dec), para_numero(bruto.get("ref_max"), dec))
+        return (
+            para_numero(bruto.get("valor"), dec),
+            str(bruto.get("unidade") or "").strip(),
+            para_numero(bruto.get("ref_min"), dec),
+            para_numero(bruto.get("ref_max"), dec),
+        )
     return para_numero(bruto, dec), "", None, None
-
-def _iterar_parametros(params):
-    """Itera parâmetros sem descartar repetições quando a origem é uma lista ou JSON."""
-    if isinstance(params, str):
-        try:
-            params = json.loads(params)
-        except Exception:
-            return
-    if isinstance(params, list):
-        for item in params:
-            if not isinstance(item, dict):
-                continue
-            nome = next((item.get(k) for k in _CHAVES_NOME_PARAM if item.get(k)), None)
-            if nome:
-                bruto = {k: v for k, v in item.items() if k not in _CHAVES_NOME_PARAM}
-                yield str(nome), bruto
-    elif isinstance(params, dict):
-        yield from params.items()
 
 
 def detectar_duplicidades_parametros(params):
-    """Identifica nomes diferentes que representam o mesmo parâmetro no mesmo documento.
-
-    Ex.: HGB + Hemoglobina; Creatinina + creatinina; peso_kg + Peso.
-    A comparação considera o nome padronizado, sem acentos e sem diferença de maiúsculas.
-    """
+    """Identifica nomes diferentes que representam o mesmo parâmetro no mesmo documento."""
     vistos, duplicados = {}, []
     for nome, bruto in _iterar_parametros(params):
-        valor, _, _, _ = extrair_valor_param(bruto, nome)
+        valor, unid, _, _ = extrair_valor_param(bruto, nome)
         if valor is None:
             continue
-        nome_pad = normalizar_nome_parametro(nome)
+        nome_pad = normalizar_nome_parametro(nome, unid)
         if motivo_parametro_ignorado(nome_pad):
             continue
         chave = _chave_param(nome_pad)
@@ -1163,27 +2054,30 @@ def detectar_duplicidades_parametros(params):
 
 
 def normalizar_parametros(params):
-    """Padroniza nomes, números e unidades usando o catálogo ativo.
-
-    Em colisões, conserva a primeira ocorrência; a interface verifica e bloqueia
-    as colisões antes de permitir o salvamento.
-    """
+    """Padroniza nomes, números, unidades e referências para uma única unidade canônica."""
     saida, vistos = {}, set()
     for nome, bruto in _iterar_parametros(params):
         valor, unid, rmin, rmax = extrair_valor_param(bruto, nome)
         if valor is None:
             continue
-        nome_pad = normalizar_nome_parametro(nome)
-        if not unid:
-            unid = _CATALOGO_UNIDADES_ATIVO.get(_chave_param(nome_pad), "")
+        nome_pad = normalizar_nome_parametro(nome, unid)
         if motivo_parametro_ignorado(nome_pad):
             continue
         chave = _chave_param(nome_pad)
         if chave in vistos:
             continue
         vistos.add(chave)
-        saida[nome_pad] = {"valor": valor, "unidade": unid, "ref_min": rmin, "ref_max": rmax}
+        v_conv, u_pad, rmin_conv, rmax_conv, _ = converter_para_unidade_padrao(
+            nome, nome_pad, valor, unid, rmin, rmax
+        )
+        saida[nome_pad] = {
+            "valor": v_conv,
+            "unidade": u_pad,
+            "ref_min": rmin_conv,
+            "ref_max": rmax_conv,
+        }
     return saida
+
 
 
 _GRUPOS_PARAMETROS_CATALOGO = ["Hemograma", "Bioquímica", "Urina", "Citologia", "Acompanhamento", "Outros"]
@@ -1619,29 +2513,36 @@ def resumir_parametros(params):
     return "; ".join(partes)
 
 def tabela_conferencia(params, especie="cao"):
-    """Tabela para conferir, ANTES de guardar, o que a IA leu na foto.
-    Marca leituras suspeitas (resultado igual ao limite da referência = provável troca de coluna,
-    ou valor absurdamente fora do esperado = provável troca de linha)."""
+    """Tabela de conferência pré-salvamento, já mostrando o valor convertido na unidade padrão."""
     linhas = []
     for nome, bruto in _como_dict(params).items():
-        valor, unid, rmin, rmax = extrair_valor_param(bruto, nome)
+        valor, unid_orig, rmin, rmax = extrair_valor_param(bruto, nome)
         if valor is None:
             continue
-        nome_pad = normalizar_nome_parametro(nome)
-        a, b = _normalizar_faixa(rmin, rmax)
-        situacao = classificar_valor(valor, a, b) if a is not None else "sem_ref"
-        alerta = ""
-        if a is not None and (valor == b or (a > 0 and valor == a)):
-            alerta = "⚠️ igual ao limite da referência — confira"
+        nome_pad = normalizar_nome_parametro(nome, unid_orig)
+        v_conv, unid_pad, rmin_c, rmax_c, convertido = converter_para_unidade_padrao(
+            nome, nome_pad, valor, unid_orig, rmin, rmax
+        )
+        a, b = _normalizar_faixa(rmin_c, rmax_c)
+        situacao = classificar_valor(v_conv, a, b) if a is not None else "sem_ref"
+        alertas = []
+        if convertido:
+            u_txt = f" {unid_orig}" if unid_orig else ""
+            alertas.append(f"🔄 convertido de {valor:g}{u_txt}")
+        if a is not None and (v_conv == b or (a > 0 and v_conv == a)):
+            alertas.append("⚠️ igual ao limite da referência — confira")
         padrao = REFERENCIAS_PADRAO.get(nome_pad)
-        if not alerta and padrao and not padrao.get("milhar"):
+        if padrao:
             lo, hi = padrao[especie]
-            if valor > hi * 10 or (lo > 0 and valor < lo / 10):
-                alerta = "⚠️ muito fora do esperado — confira com a foto"
+            if v_conv > hi * 10 or (lo > 0 and v_conv < lo / 10):
+                alertas.append("⚠️ muito fora do esperado — confira com a foto")
         linhas.append({
-            "Parâmetro": nome_pad, "Resultado": f"{valor:g}", "Unidade": unid or "—",
+            "Parâmetro": nome_pad,
+            "Resultado": f"{v_conv:g}",
+            "Unidade": unid_pad or "—",
             "Referência do laudo": f"{a:g} – {b:g}" if a is not None else "—",
-            "Situação": ROTULO_STATUS[situacao], "Alerta": alerta,
+            "Situação": ROTULO_STATUS[situacao],
+            "Alerta": " · ".join(alertas),
         })
     return pd.DataFrame(linhas)
 
@@ -1683,89 +2584,109 @@ def _inferir_unidade_parametro(nome_original, unidade, nome_pad):
 
 
 def montar_df_exames(df_hist, especie="cao"):
-    """Tabela longa (uma linha por data x parâmetro) com referência já resolvida."""
+    """Tabela longa (data x parâmetro) com nomes e unidades 100% padronizados para análise temporal."""
     vazio = pd.DataFrame(columns=_COLUNAS_EXAMES)
     if df_hist is None or df_hist.empty:
         return vazio
-    if "created_at" in df_hist.columns:               # várias medições no mesmo dia: vale a última SALVA
+    if "created_at" in df_hist.columns:
         try:
             criado = pd.to_datetime(df_hist["created_at"], format="ISO8601", utc=True, errors="coerce")
             df_hist = df_hist.loc[criado.sort_values(kind="stable", na_position="first").index]
         except Exception:
             pass
+
     linhas, overrides = [], {}
     for _, r in df_hist.iterrows():
         tipo = str(r.get("tipo_documento", ""))
-        if re.search(TIPO_FAIXA, tipo, re.I):            # faixas personalizadas: a última guardada vale
+        if re.search(TIPO_FAIXA, tipo, re.I):
             for nome, bruto in _como_dict(r.get("parametros")).items():
                 if isinstance(bruto, dict):
+                    unid_o = _s(bruto.get("unidade"))
+                    nome_p = normalizar_nome_parametro(nome, unid_o)
                     a_, b_ = _normalizar_faixa(bruto.get("ref_min"), bruto.get("ref_max"))
-                    overrides[normalizar_nome_parametro(nome)] = (a_, b_, _s(bruto.get("unidade"))) if a_ is not None else None
+                    if a_ is not None:
+                        _, u_p, a_c, b_c, _ = converter_para_unidade_padrao(nome, nome_p, a_, unid_o, a_, b_)
+                        overrides[nome_p] = (a_c, b_c, u_p)
+                    else:
+                        overrides[nome_p] = None
             continue
         if re.search(r"nutri|lembrete|medicament|exame solicitado", tipo, re.I):
             continue
+
         documento, registro_id = _texto_documento(r, tipo), r.get("id")
         data = parse_data(r.get("data"))
         params = _como_dict(r.get("parametros"))
         achados = normalizar_itens(r.get("itens")).get("achados", [])
         if not data or not (params or achados):
             continue
+
         for nome, bruto in params.items():
             valor, unid, rmin, rmax = extrair_valor_param(bruto, nome)
             if valor is None:
                 continue
-            nome_pad = normalizar_nome_parametro(nome)
+            nome_pad = normalizar_nome_parametro(nome, unid)
             if motivo_parametro_ignorado(nome_pad, tipo):
                 continue
-            unid = _inferir_unidade_parametro(nome, unid, nome_pad)
-            valor, unid, fator = _ajustar_escala(nome_pad, valor, unid)
-            if fator != 1:                              # a faixa do laudo acompanha a mudança de escala
-                rmin = rmin * fator if rmin is not None and abs(rmin) < 1000 else rmin
-                rmax = rmax * fator if rmax is not None and abs(rmax) < 1000 else rmax
-            linhas.append({"data": pd.Timestamp(data), "parametro": nome_pad, "valor": valor,
-                           "unidade": unid or _UNIDADE_PADRAO.get(nome_pad, ""), "ref_min": rmin, "ref_max": rmax,
-                           "registro_id": registro_id, "documento": documento})
-        for a in achados:                               # ex.: "até 15 leveduras por campo" na citologia
+            v_conv, unid_pad, rmin_conv, rmax_conv, _ = converter_para_unidade_padrao(
+                nome, nome_pad, valor, unid, rmin, rmax
+            )
+            linhas.append({
+                "data": pd.Timestamp(data),
+                "parametro": nome_pad,
+                "valor": v_conv,
+                "unidade": unid_pad,
+                "ref_min": rmin_conv,
+                "ref_max": rmax_conv,
+                "registro_id": registro_id,
+                "documento": documento,
+            })
+
+        for a in achados:
             if a["quantidade"] is None or not a["estrutura"]:
                 continue
             nome_ach = f"{a['estrutura']} ({a['exame'] or 'citologia'}{', ' + a['unidade'] if a['unidade'] else ''})"
-            linhas.append({"data": pd.Timestamp(data), "parametro": nome_ach, "valor": float(a["quantidade"]),
-                           "unidade": a["unidade"], "ref_min": None, "ref_max": None,
-                           "registro_id": registro_id, "documento": documento})
+            linhas.append({
+                "data": pd.Timestamp(data),
+                "parametro": nome_ach,
+                "valor": float(a["quantidade"]),
+                "unidade": a["unidade"],
+                "ref_min": None,
+                "ref_max": None,
+                "registro_id": registro_id,
+                "documento": documento,
+            })
+
     if not linhas:
         return vazio
 
     df = pd.DataFrame(linhas)
     for c in ("ref_min", "ref_max"):
         df[c] = pd.to_numeric(df[c], errors="coerce")
-    # Preserva medições distintas feitas no mesmo dia. A versão anterior descartava
-    # silenciosamente todas, exceto a última, o que ocultava aferições repetidas.
-    # Duplicatas dentro do mesmo registro continuam sendo removidas.
+
     df = df.sort_values("data", kind="stable")
     if "registro_id" in df.columns:
         df = df.drop_duplicates(subset=["registro_id", "parametro"], keep="last")
-    # O MESMO documento salvo mais de uma vez gera registros diferentes com data, parâmetro, valor e unidade
-    # idênticos: isso não acrescenta informação (só infla n, média e desvio), então vale uma única vez.
-    # Aferições (peso, pressão...) ficam de fora: duas pressões iguais no mesmo dia são duas medidas reais.
-    # Valores DIFERENTES no mesmo dia continuam preservados como medições separadas.
+
     repetido = df.duplicated(subset=["data", "parametro", "valor", "unidade"], keep="last")
     df = df[~(repetido & ~df["parametro"].isin(_PARAMS_ACOMPANHAMENTO))]
-    # Não junta, por exemplo, g/dL com mg/dL na mesma curva. Séries com unidade
-    # ausente também ficam separadas quando existem observações com unidade conhecida.
+
+    # Só separa em [unidade] se for um parâmetro FORA do catálogo padrão com unidades realmente incompatíveis
     for nome_base, grupo_unidades in df.groupby("parametro", sort=False):
+        if nome_base in CATALOGO_CLINICO_PADRAO:
+            continue
         unidades = {str(x).strip() for x in grupo_unidades["unidade"] if str(x).strip()}
-        tem_sem_unidade = grupo_unidades["unidade"].fillna("").astype(str).str.strip().eq("").any()
-        if len(unidades) > 1 or (len(unidades) == 1 and tem_sem_unidade):
+        if len(unidades) > 1:
             for idx_u, linha_u in grupo_unidades.iterrows():
                 sufixo_u = str(linha_u["unidade"]).strip() or "unidade não informada"
                 df.at[idx_u, "parametro"] = f"{nome_base} [{sufixo_u}]"
+
     df = df.reset_index(drop=True)
 
     refs = {}
     for p, g in df.groupby("parametro"):
         unid = next((u for u in reversed(g["unidade"].tolist()) if u), "")
         rmin, rmax, origem = float("nan"), float("nan"), "—"
-        for _, lin in g.iloc[::-1].iterrows():          # usa a faixa do laudo mais recente
+        for _, lin in g.iloc[::-1].iterrows():
             a, b = _normalizar_faixa(lin["ref_min"], lin["ref_max"])
             if a is not None:
                 rmin, rmax, origem = a, b, "laudo"
@@ -1776,7 +2697,7 @@ def montar_df_exames(df_hist, especie="cao"):
                 a, b = padrao[especie]
                 rmin, rmax, origem = a, b, "padrão"
                 unid = unid or padrao["unidade"]
-        if overrides.get(p):                             # faixa personalizada vence laudo e padrão
+        if overrides.get(p):
             a_, b_, u_ = overrides[p]
             unid, rmin, rmax, origem = unid or u_, a_, b_, "personalizada"
         refs[p] = (unid, rmin, rmax, origem)
@@ -1787,6 +2708,7 @@ def montar_df_exames(df_hist, especie="cao"):
     df["origem_ref"] = df["parametro"].map(lambda p: refs[p][3])
     df["grupo"] = df["parametro"].map(grupo_parametro)
     return df[_COLUNAS_EXAMES]
+
 
 def resumo_ultimos_exames(df_ex):
     linhas = []
@@ -2231,57 +3153,7 @@ def construir_fig_parametro(g, unid, rmin, rmax, tendencia=False, media_movel=Fa
 # ==========================================
 # A API recupera publicações e resumos. Ela NÃO diagnostica nem decide se um animal
 # tem uma doença. A IA apenas organiza hipóteses sustentadas pelas fontes recuperadas.
-_TERMOS_LITERATURA_VET = {
-    "Albumina": "hypoalbuminemia OR hyperalbuminemia OR serum albumin",
-    "Globulina": "hyperglobulinemia OR hypergammaglobulinemia OR serum globulin",
-    "Proteínas Totais": "hyperproteinemia OR hypoproteinemia OR total serum protein",
-    "Proteínas Totais Plasmáticas": "plasma total protein hyperproteinemia hypoproteinemia",
-    "Relação Albumina/Globulina": "albumin globulin ratio OR A:G ratio",
-    "Creatinina": "serum creatinine azotemia renal function",
-    "Ureia": "blood urea nitrogen urea azotemia",
-    "SDMA": "symmetric dimethylarginine SDMA kidney function",
-    "Fósforo": "hyperphosphatemia hypophosphatemia phosphorus kidney disease",
-    "Relação Proteína/Creatinina Urinária": "urine protein creatinine ratio proteinuria UPC",
-    "Proteína Urinária": "proteinuria urine protein dogs cats",
-    "Creatinina Urinária": "urine creatinine protein creatinine ratio",
-    "Densidade Urinária": "urine specific gravity renal concentrating ability",
-    "Pressão Arterial Sistólica": "systemic arterial hypertension systolic blood pressure",
-    "Pressão Arterial Média": "systemic arterial hypertension mean arterial pressure",
-    "Pressão Arterial Máxima": "systemic arterial hypertension systolic blood pressure",
-    "Pressão Arterial Mínima": "diastolic blood pressure veterinary",
-    "Hemácias": "erythrocyte count anemia erythrocytosis",
-    "Hemoglobina": "hemoglobin anemia erythrocytosis",
-    "Hematócrito": "hematocrit anemia erythrocytosis",
-    "Leucócitos": "leukocytosis leukopenia leukogram",
-    "Neutrófilos": "neutrophilia neutropenia leukogram",
-    "Linfócitos": "lymphocytosis lymphopenia leukogram",
-    "Plaquetas": "thrombocytopenia thrombocytosis platelet count",
-    "ALT (TGP)": "alanine aminotransferase ALT liver enzyme",
-    "Fosfatase Alcalina": "alkaline phosphatase ALP liver enzyme",
-    "Bilirrubina Total": "hyperbilirubinemia bilirubin liver disease",
-    "Glicose": "hyperglycemia hypoglycemia glucose",
-    "Cálcio": "hypercalcemia hypocalcemia calcium",
-    "Potássio": "hyperkalemia hypokalemia potassium",
-    "Sódio": "hypernatremia hyponatremia sodium",
-    "VCM": "mean corpuscular volume microcytosis macrocytosis",
-    "HCM": "mean corpuscular hemoglobin",
-    "CHCM": "mean corpuscular hemoglobin concentration hypochromia",
-    "Segmentados": "neutrophilia neutropenia leukogram",
-    "Neutrófilos Segmentados": "neutrophilia neutropenia leukogram",
-    "Bastonetes": "band neutrophils left shift",
-    "Neutrófilos Bastonetes": "band neutrophils left shift",
-    "Monócitos": "monocytosis leukogram",
-    "Eosinófilos": "eosinophilia eosinopenia",
-    "Basófilos": "basophilia",
-    "Colesterol": "hypercholesterolemia hypocholesterolemia cholesterol",
-    "Cálcio Iônico": "ionized calcium hypercalcemia hypocalcemia",
-    "pH Urinário": "urine pH",
-    "Peso": "body weight loss weight gain body condition",
-    "Temperatura": "fever hypothermia body temperature",
-    "Frequência Cardíaca": "tachycardia bradycardia heart rate",
-    "Frequência Respiratória": "tachypnea respiratory rate",
-    "Pressão Arterial Diastólica": "diastolic blood pressure hypertension",
-}
+
 
 # Nomes de medicamentos em português -> inglês (as bases científicas são em inglês)
 _MEDICAMENTOS_EN = {
@@ -2894,7 +3766,10 @@ PROMPT_EXTRACAO_EXAME = """Você é um assistente veterinário. Leia o documento
 Regras:
 - Responda SOMENTE com um JSON válido, sem comentários e sem markdown.
 - "data": data da COLETA (ou do documento) no formato AAAA-MM-DD. No documento as datas costumam estar em DD/MM/AAAA; prefira a data da coleta à data de impressão.
-- "parametros": inclua APENAS resultados numéricos de exames (hemograma, bioquímico, urinálise etc.), um item por parâmetro, com o nome padronizado em português (ex.: Hemácias, Hemoglobina, Hematócrito, VCM, HCM, CHCM, Leucócitos, Plaquetas, Ureia, Creatinina, ALT (TGP), Fosfatase Alcalina, Glicose, Proteínas Totais, Albumina, Fósforo, Cálcio, Colesterol, Sódio, Potássio, SDMA).
+- "parametros": use SEMPRE os nomes oficiais exatos:* Hemograma: Hemácias, Hemoglobina, Hematócrito, VCM, HCM, CHCM, RDW, Leucócitos, Plaquetas, Proteínas Totais Plasmáticas; para diferencial use SEMPRE o par "Neutrófilos Segmentados (%)" e "Neutrófilos Segmentados (absoluto)" (idem para Neutrófilos Bastonetes, Linfócitos, Monócitos, Eosinófilos, Basófilos, Reticulócitos).
+  * Bioquímica: Ureia (se o laudo trouxer BUN, escreva a chave como "BUN" para conversão automática), Creatinina, SDMA, ALT (TGP), AST (TGO), Fosfatase Alcalina, GGT, Bilirrubina Total, Bilirrubina Direta, Bilirrubina Indireta, Glicose, Proteínas Totais, Albumina, Globulina, Relação Albumina/Globulina, Fósforo, Cálcio, Cálcio Iônico, Colesterol, Triglicerídeos, Sódio, Potássio, Cloreto.
+  * Urinálise: pH Urinário, Densidade Urinária, Volume Urinário, Proteína Urinária, Creatinina Urinária, Relação Proteína/Creatinina Urinária, Hemácias na Urina, Leucócitos na Urina, Cilindros Hialinos, Células Caudadas, Células de Transição. NUNCA chame Creatinina Urinária ou Proteína Urinária apenas de "Creatinina" ou "Proteína".
+  * Pressão arterial: Pressão Arterial Sistólica, Pressão Arterial Diastólica, Pressão Arterial Média (e apenas se o laudo informar os extremos das aferições: Pressão Arterial Máxima e Pressão Arterial Mínima). Informe sempre a unidade exata do laudo (ex.: mmHg, cmHg, kPa).
 - Leia LINHA POR LINHA. Em cada linha, "valor" é SEMPRE o RESULTADO do paciente. Os valores de referência ficam em outra coluna ("Valores de referência", "VR", "Intervalo") e vão SOMENTE em ref_min/ref_max. Nunca use um valor de referência como resultado e nunca misture dados de linhas diferentes.
 - Se uma linha tiver resultado relativo (%) e absoluto (/µL), crie DOIS itens separados, por exemplo "Neutrófilos Segmentados (%)" e "Neutrófilos Segmentados (absoluto)".
 - Se um valor estiver ilegível ou ausente, OMITA o parâmetro. Nunca invente nem estime.
