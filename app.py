@@ -16,6 +16,7 @@ import base64
 from io import BytesIO
 from supabase import create_client, Client
 import re
+import html
 import math
 import copy
 import hashlib
@@ -38,7 +39,76 @@ except ImportError:
 
 st.set_page_config(page_title="Relatório do Pet", page_icon="🐕", layout="wide")
 
-VERSAO_APP = "2.3 - Comportamento com álbum (Storage), Motor local + Cruzamento completo e Exames a Solicitar"
+st.markdown("""
+<style>
+/* Layout clínico limpo e compatível com tema claro e escuro */
+.block-container {
+    padding-top: 1.5rem;
+    padding-bottom: 2.5rem;
+}
+.stTabs [data-baseweb="tab-list"] {
+    gap: 6px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.3);
+}
+.stTabs [data-baseweb="tab"] {
+    border-radius: 8px 8px 0 0;
+    padding: 8px 14px;
+    font-weight: 500;
+}
+.clin-card {
+    background: var(--secondary-background-color, #ffffff);
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    border-top: 3px solid #3b82f6;
+    border-radius: 10px;
+    padding: 14px 16px;
+    min-height: 126px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+}
+.clin-card.amber { border-top-color: #f59e0b; }
+.clin-card.red   { border-top-color: #ef4444; }
+.clin-card.teal  { border-top-color: #0d9488; }
+.clin-card.slate { border-top-color: #6366f1; }
+
+.clin-card-title {
+    font-size: 0.78rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    opacity: 0.75;
+    margin-bottom: 8px;
+}
+.clin-card-body {
+    font-size: 0.9rem;
+    color: var(--text-color, #0f172a);
+    line-height: 1.48;
+}
+.clin-empty {
+    opacity: 0.62;
+    font-size: 0.86rem;
+}
+.clin-item {
+    margin-bottom: 4px;
+}
+.clin-badge {
+    display: inline-block;
+    background: rgba(239, 68, 68, 0.12);
+    color: #dc2626;
+    border: 1px solid rgba(239, 68, 68, 0.35);
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 0.78rem;
+    font-weight: 500;
+    margin: 2px 4px 2px 0;
+}
+.clin-badge-more {
+    background: rgba(148, 163, 184, 0.18);
+    color: var(--text-color, #475569);
+    border-color: rgba(148, 163, 184, 0.4);
+}
+</style>
+""", unsafe_allow_html=True)
+
+VERSAO_APP = "2.4 - Prontuário Clínico Integrado"
 
 # ==========================================
 # DATAS: PADRÃO BRASILEIRO (DD/MM/AAAA)
@@ -97,9 +167,10 @@ supabase: Client = create_client(supabase_url, supabase_key)
 # ==========================================
 
 # Modelo padrão (pode ser trocado em Secrets: GEMINI_MODEL = "...").
-# Se o nome configurado não existir (erro 404), o app tenta automaticamente o alias abaixo.
-MODELO_GEMINI_PADRAO = "gemini-3.7-flash"
-MODELO_GEMINI_RESERVA = "gemini-flash-latest"
+# Se o nome configurado não existir (erro 404), o app tenta automaticamente os modelos ativos abaixo.
+MODELO_GEMINI_PADRAO = "gemini-3.8-flash"
+MODELO_GEMINI_RESERVA = "gemini-3.5-flash-lite"
+MODELOS_GROQ_RESERVA = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
 
 def _modelo_gemini():
     return st.secrets.get("GEMINI_MODEL", MODELO_GEMINI_PADRAO)
@@ -115,21 +186,22 @@ def _erro_transitorio(e):
 
 def _erro_modelo_inexistente(e):
     t = str(e).lower()
-    return any(s in t for s in ("404", "not_found", "not found", "no longer available"))
+    return any(s in t for s in ("404", "not_found", "not found", "no longer available", "decommissioned", "model_not_found"))
 
 
 def _gemini_generate(contents, config=None, tentativas=3):
     """Chama o Gemini com um cliente NOVO e MANTIDO VIVO durante toda a chamada.
     (O erro 'client has been closed' acontece quando o Client é criado e usado numa
     única linha: o Python o descarta, o __del__ fecha a conexão e a requisição falha.)
-    Se o modelo configurado não existir, tenta o modelo de reserva."""
+    Se o modelo configurado nos Secrets não existir (404), tenta automaticamente os modelos ativos."""
     api_key = st.secrets.get("GEMINI_API_KEY")
     if not api_key:
         raise ValueError("Chave GEMINI_API_KEY não encontrada nos Secrets.")
 
-    modelos = [_modelo_gemini()]
-    if MODELO_GEMINI_RESERVA not in modelos:
-        modelos.append(MODELO_GEMINI_RESERVA)
+    modelos = []
+    for m in (_modelo_gemini(), MODELO_GEMINI_PADRAO, MODELO_GEMINI_RESERVA):
+        if m and m not in modelos:
+            modelos.append(m)
 
     ultimo_erro = None
     for modelo in modelos:
@@ -162,7 +234,11 @@ def _chamar_groq(prompt, json_mode=False):
     if not api_key:
         raise ValueError("Chave GROQ_API_KEY não encontrada nos Secrets.")
 
-    groq_model = st.secrets.get("GROQ_MODEL", "openai/gpt-oss-120b")
+    groq_secret = st.secrets.get("GROQ_MODEL", MODELOS_GROQ_RESERVA[0])
+    modelos_groq = []
+    for m in (groq_secret, *MODELOS_GROQ_RESERVA):
+        if m and m not in modelos_groq:
+            modelos_groq.append(m)
 
     client = OpenAI(
         base_url="https://api.groq.com/openai/v1",
@@ -175,14 +251,22 @@ def _chamar_groq(prompt, json_mode=False):
         if "json" not in prompt.lower():
             prompt += "\nResponda estritamente no formato JSON."
 
-    response = client.chat.completions.create(
-        model=groq_model,
-        messages=[{"role": "user", "content": prompt}],
-        timeout=30,
-        **kwargs
-    )
-
-    return response.choices[0].message.content
+    ultimo_erro = None
+    for groq_model in modelos_groq:
+        try:
+            response = client.chat.completions.create(
+                model=groq_model,
+                messages=[{"role": "user", "content": prompt}],
+                timeout=30,
+                **kwargs
+            )
+            return response.choices[0].message.content
+        except Exception as e:
+            ultimo_erro = e
+            if _erro_modelo_inexistente(e):
+                continue
+            raise
+    raise ultimo_erro
 
 
 @st.cache_resource
@@ -4408,7 +4492,7 @@ def renderizar_analise_integrada_completa(paciente, especie, df_ex, df_hist_pac,
     local = construir_dossie_clinico_local(paciente, especie, df_ex, df_hist_pac, tend, sel_meds, sel_params)
 
     st.markdown("---")
-    st.markdown("#### 2️⃣ Pré-análise do Motor Local (Python/pandas — sem gasto de IA)")
+    st.markdown("#### 2️⃣ Pré-análise Clínica Integrada")
 
     if local["alertas_urgencia"]:
         st.error("🚨 **Alertas de urgência nos últimos 14 dias:**\n" + "\n".join(f"- {a}" for a in local["alertas_urgencia"]))
@@ -4419,7 +4503,7 @@ def renderizar_analise_integrada_completa(paciente, especie, df_ex, df_hist_pac,
     k3.metric("Medicamentos", len(sel_meds))
     k4.metric("Dieta atual", local["dieta_atual"]["marca"][:18] if local["dieta_atual"] else "Não cadastrada")
 
-    with st.expander("🔎 Correlações temporais e lacunas detectadas pelo Motor Local", expanded=True):
+    with st.expander("🔎 Correlações temporais e lacunas identificadas", expanded=True):
         alguma_correlacao = False
         if local["cruz_med_exame"] is not None and not local["cruz_med_exame"].empty:
             alguma_correlacao = True
@@ -4448,20 +4532,20 @@ def renderizar_analise_integrada_completa(paciente, especie, df_ex, df_hist_pac,
                 if c_r2.button("➕ Solicitar", key=f"regra_sol_{paciente}_{idx_r}", use_container_width=True):
                     ok, msg = salvar_exame_solicitado(
                         paciente, sug["exame"], sug["motivo"], sug["prioridade"], sug["preparo"],
-                        origem="Motor local (regras clínicas)",
+                        origem="Triagem clínica automática",
                     )
                     if ok:
                         st.toast("Adicionado à aba Exames a Solicitar!", icon="🧪")
                     else:
                         st.info(msg)
         if not alguma_correlacao:
-            st.caption("Nenhuma correlação temporal direta detectada ainda; adicione mais datas de exames, dieta ou comportamento para enriquecer o motor local.")
+            st.caption("Nenhuma correlação temporal direta detectada ainda; adicione mais datas de exames, dieta ou comportamento para enriquecer a análise clínica.")
 
     # ---------- CAMADA 2/3: AGENTE DE IA + LITERATURA ----------
     st.markdown("---")
     st.markdown("#### 3️⃣ Agente de IA + Literatura Científica (hipóteses diagnósticas diferenciais)")
     st.caption(
-        "Envia o dossiê compacto já processado pelo Motor Local (exames + comportamento + dieta + medicamentos) "
+        "Envia o resumo clínico consolidado (exames + comportamento + dieta + medicamentos) "
         "junto com resumos científicos do Europe PMC/PubMed. O nome do pet não é enviado."
     )
 
@@ -4705,16 +4789,18 @@ def renderizar_aba_exames_solicitar(nome_perfil_atual):
 
 
 def painel_hoje(paciente):
-    """O que precisa de atenção agora: doses do dia, lembretes próximos e exames fora da faixa."""
+    """Painel de acompanhamento imediato: doses do dia, lembretes configuráveis, exames alterados e pendências."""
     df = carregar_historico()
     if df.empty or "paciente" not in df.columns:
         return
     df_p = df[df["paciente"].astype(str).str.strip() == paciente]
     if df_p.empty:
         return
+
     hoje = _hoje_br()
+    todos_lemb = lembretes_do_paciente(df_p, paciente)
     doses = doses_do_dia(montar_tratamentos(df_p), hoje)
-    proximos = [x for x in lembretes_do_paciente(df_p, paciente) if 0 <= (x["data"] - hoje).days <= 7]
+
     configurar_catalogo_parametros(carregar_catalogo_parametros(paciente))
     df_ex = montar_df_exames(df_p, especie_do_paciente(paciente))
     fora = []
@@ -4722,6 +4808,7 @@ def painel_hoje(paciente):
         resumo = resumo_ultimos_exames(df_ex[df_ex["data"].dt.date <= hoje]) if (df_ex["data"].dt.date <= hoje).any() else None
         if resumo is not None:
             fora = list(resumo.loc[resumo["status"].isin(["abaixo", "acima"]), "Parâmetro"])
+
     exames_pend = [x for x in extrair_exames_solicitados(df_p) if x["status"] in ("Pendente", "Agendado")]
     especie_p = especie_do_paciente(paciente)
     ev_7d = extrair_eventos_comportamento(df_p, dias=7)
@@ -4730,19 +4817,88 @@ def painel_hoje(paciente):
         for al in avaliar_alertas_urgencia_evento(ev["tags"], ev["intensidade"], ev["frr"], ev["energia"], especie_p):
             alertas_7d.append(f"{ev['data'].strftime('%d/%m')}: {al}")
 
-    if not (doses or proximos or fora or exames_pend or alertas_7d):
+    tem_lembrete_60d = any(0 <= (x["data"] - hoje).days <= 60 for x in todos_lemb)
+    if not (doses or tem_lembrete_60d or fora or exames_pend or alertas_7d):
         return
-    with st.container(border=True):
-        if alertas_7d:
-            st.error("🚨 **Alerta comportamental recente (7d):** " + " | ".join(alertas_7d[:2]))
-        c1, c2, c3, c4 = st.columns(4)
-        c1.markdown("**💊 Doses de hoje**  \n" + ("  \n".join(f"{m} — {n}×" for m, n in doses) or "Nenhuma"))
-        c2.markdown("**🔔 Próximos 7 dias**  \n" + ("  \n".join(
-            f"{x['data'].strftime('%d/%m')} {x['hora'].strftime('%H:%M')} · {x['item']}" for x in proximos[:5]) or "Nada agendado"))
-        c3.markdown("**🩺 Fora da faixa (último valor)**  \n" + (", ".join(fora[:6]) + (" …" if len(fora) > 6 else "")
-                                                               if fora else "Nenhum"))
-        c4.markdown("**🧪 Exames a solicitar**  \n" + ("  \n".join(
-            f"{x['exame'][:36]} ({x['status']})" for x in exames_pend[:4]) or "Nenhum pendente"))
+
+    col_tit, col_per = st.columns([4, 1.3], vertical_alignment="bottom")
+    with col_tit:
+        st.markdown("##### Resumo de Acompanhamento")
+    with col_per:
+        dias_lemb = st.selectbox(
+            "Janela de lembretes",
+            options=[7, 14, 30, 60],
+            index=1,
+            format_func=lambda d: f"Próximos {d} dias",
+            key=f"janela_lembretes_{paciente}",
+            label_visibility="collapsed",
+        )
+
+    proximos = [x for x in todos_lemb if 0 <= (x["data"] - hoje).days <= dias_lemb]
+
+    if alertas_7d:
+        st.error("🚨 **Alerta comportamental recente (7 dias):** " + " | ".join(alertas_7d[:2]))
+
+    if doses:
+        html_doses = "".join(
+            f"<div class='clin-item'>• <b>{html.escape(str(m))}</b> — {n}× hoje</div>"
+            for m, n in doses
+        )
+    else:
+        html_doses = "<span class='clin-empty'>Nenhuma dose prevista hoje</span>"
+
+    if proximos:
+        html_lemb = "".join(
+            f"<div class='clin-item'>• <b>{x['data'].strftime('%d/%m')} {x['hora'].strftime('%H:%M')}</b> · {html.escape(str(x['item']))}</div>"
+            for x in proximos[:5]
+        )
+        if len(proximos) > 5:
+            html_lemb += f"<div class='clin-empty'>+{len(proximos) - 5} lembrete(s)</div>"
+    else:
+        html_lemb = f"<span class='clin-empty'>Nada agendado nos próximos {dias_lemb} dias</span>"
+
+    if fora:
+        badges = "".join(
+            f"<span class='clin-badge'>{html.escape(str(p))}</span>"
+            for p in fora[:6]
+        )
+        if len(fora) > 6:
+            badges += f"<span class='clin-badge clin-badge-more'>+{len(fora) - 6}</span>"
+        html_fora = badges
+    else:
+        html_fora = "<span class='clin-empty'>Todos dentro da faixa</span>"
+
+    if exames_pend:
+        html_pend = "".join(
+            f"<div class='clin-item'>• {html.escape(str(x['exame'][:36]))} <span class='clin-empty'>({html.escape(str(x['status']))})</span></div>"
+            for x in exames_pend[:4]
+        )
+        if len(exames_pend) > 4:
+            html_pend += f"<div class='clin-empty'>+{len(exames_pend) - 4} exame(s)</div>"
+    else:
+        html_pend = "<span class='clin-empty'>Nenhum exame pendente</span>"
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.markdown(
+        f"<div class='clin-card teal'><div class='clin-card-title'>💊 Doses de hoje</div>"
+        f"<div class='clin-card-body'>{html_doses}</div></div>",
+        unsafe_allow_html=True,
+    )
+    c2.markdown(
+        f"<div class='clin-card amber'><div class='clin-card-title'>🔔 Próximos {dias_lemb} dias</div>"
+        f"<div class='clin-card-body'>{html_lemb}</div></div>",
+        unsafe_allow_html=True,
+    )
+    c3.markdown(
+        f"<div class='clin-card red'><div class='clin-card-title'>🩺 Fora da faixa (último exame)</div>"
+        f"<div class='clin-card-body'>{html_fora}</div></div>",
+        unsafe_allow_html=True,
+    )
+    c4.markdown(
+        f"<div class='clin-card slate'><div class='clin-card-title'>🧪 Exames a solicitar</div>"
+        f"<div class='clin-card-body'>{html_pend}</div></div>",
+        unsafe_allow_html=True,
+    )
 
 painel_hoje(nome_perfil)
 st.markdown("---")
@@ -4805,7 +4961,7 @@ with tab1:
                     st.error(f"Erro no processamento da IA: {e}")
 
     if not st.session_state.dados_ia:
-        if st.button("✍️ Registrar manualmente (sem IA)", use_container_width=True, key="registro_manual"):
+        if st.button("✍️ Registrar manualmente", use_container_width=True, key="registro_manual"):
             st.session_state.dados_ia = {"data": _hoje_br().isoformat(), "tipo_documento": "Exame", "medico": "",
                                          "resumo": "", "parametros": {}, "itens": {}, "_origem": "preenchimento manual"}
             st.rerun()
@@ -6717,7 +6873,7 @@ with tab7:
             else:
                 st.info("Sem chave de IA nos Secrets: preencha manualmente.")
     with col_manual:
-        if st.button("✍️ Preencher manualmente (sem IA)", use_container_width=True):
+        if st.button("✍️ Preencher manualmente", use_container_width=True):
             st.session_state["dados_dieta_temp"] = dict(DIETA_VAZIA)
 
     if "dados_dieta_temp" in st.session_state:
@@ -6835,4 +6991,3 @@ with tab_comp:
 # ==========================================
 with tab_sol:
     renderizar_aba_exames_solicitar(nome_perfil)
-
