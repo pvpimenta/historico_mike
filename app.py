@@ -873,7 +873,68 @@ def _como_dict(params):
         params = convertido
     return params if isinstance(params, dict) else {}
 
+def detectar_especie(raca):
+    """Identifica 'gato' ou 'cao' a partir do texto do campo Espécie / Raça."""
+    txt = _chave(raca or "")
+    termos_gato = (
+        "gato", "gata", "felin", "cat", "siames", "persa",
+        "maine coon", "ragdoll", "sphynx", "bengal", "angora",
+    )
+    return "gato" if any(t in txt for t in termos_gato) else "cao"
 
+
+def _iterar_parametros(params):
+    """Itera sobre pares (nome, bruto) preservando eventuais repetições em listas."""
+    if isinstance(params, str):
+        try:
+            params = json.loads(params)
+        except Exception:
+            return
+    if isinstance(params, list):
+        for item in params:
+            if not isinstance(item, dict):
+                continue
+            nome = next((item[k] for k in _CHAVES_NOME_PARAM if item.get(k)), None)
+            if nome:
+                yield str(nome), {k: v for k, v in item.items() if k not in _CHAVES_NOME_PARAM}
+    elif isinstance(params, dict):
+        for nome, bruto in params.items():
+            yield str(nome), bruto
+
+
+def _normalizar_faixa(rmin, rmax):
+    """Devolve (min, max) como floats válidos quando max > min; caso contrário (None, None)."""
+    a = para_numero(rmin)
+    b = para_numero(rmax)
+    if a is None or b is None or math.isnan(a) or math.isnan(b) or b <= a:
+        return None, None
+    return float(a), float(b)
+
+
+def ref_valida(rmin, rmax):
+    a, b = _normalizar_faixa(rmin, rmax)
+    return a is not None and b is not None
+
+
+def classificar_valor(valor, rmin, rmax):
+    a, b = _normalizar_faixa(rmin, rmax)
+    v = para_numero(valor)
+    if a is None or v is None:
+        return "sem_ref"
+    if v < a:
+        return "abaixo"
+    if v > b:
+        return "acima"
+    return "normal"
+
+
+ROTULO_STATUS = {
+    "acima": "⬆️ Acima",
+    "abaixo": "⬇️ Abaixo",
+    "normal": "✅ Normal",
+    "sem_ref": "⚪ Sem referência",
+}
+_ORDEM_STATUS = {"acima": 0, "abaixo": 1, "normal": 2, "sem_ref": 3}
 
 # ==============================================================================
 # CATÁLOGO CLÍNICO MESTRE (FONTE ÚNICA DE VERDADE)
@@ -1691,7 +1752,8 @@ def normalizar_nome_parametro(nome, unidade=""):
     # 1) Se o nome vier sem "(%)" mas a unidade for "%", redireciona diferenciais para a versão "(%)"
     u_limpa = re.sub(r"\s+", "", str(unidade or "")).lower()
     if u_limpa == "%" and "(%)" not in original and not re.search(r"abs", chave_full):
-        cand_pct = _chave_param(f"{re.sub(r'\(.*?\)', '', original).strip()} (%)")
+        sem_parenteses = re.sub(r"\(.*?\)", "", original).strip()
+        cand_pct = _chave_param(f"{sem_parenteses} (%)")
         if cand_pct in _ALIAS_MAP:
             return _ALIAS_MAP[cand_pct]
 
