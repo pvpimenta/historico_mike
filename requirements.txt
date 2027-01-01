@@ -9,3 +9,4 @@ fpdf2
 pdfplumber
 pytesseract
 plotly
+cryptography>=42.0.0
